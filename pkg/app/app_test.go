@@ -52,6 +52,7 @@ func TestNewOptionOverridesProfile(t *testing.T) {
 	assert.Equal(t, "team-prod", a.headers.Get("X-Team"), "profile header env expansion")
 	assert.Equal(t, "prod", a.headers.Get("X-Extra"), "option header env expansion")
 	assert.Equal(t, "https://mcp.acme.example/mcp", a.prof.URL)
+	assert.Equal(t, a.headers, a.flow().Headers, "discovery passes the same gate as MCP traffic")
 }
 
 func TestNewErrors(t *testing.T) {

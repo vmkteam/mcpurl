@@ -34,6 +34,7 @@ type Flow struct {
 	Clients      *ClientStore // dynamic registrations; nil = ClientsDir()
 	LockDir      string       // default: LockDir()
 	HTTP         *http.Client // nil = http.DefaultClient
+	Headers      http.Header  // profile headers: on discovery requests to the MCP server's origin only (resourceClient)
 	Logf         func(format string, args ...any)
 	Warnf        func(format string, args ...any) // operator-facing events; nil = Logf
 	Msg          io.Writer                        // user-facing output (browser hint); nil = stderr
@@ -121,6 +122,65 @@ func (f *Flow) tokenClient() *http.Client {
 	c := *f.httpc()
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &c
+}
+
+// resourceClient is httpc for discovery requests bound for the MCP server —
+// the challenge probe, the PRM GETs. They carry the profile headers when they
+// go to the endpoint's own origin: a gate in front of the server (a pre-auth
+// header at its reverse proxy, a 403 for everything without it) lets the MCP
+// traffic through and must let discovery through too. The header may be a
+// secret meant for that gate, so it never goes to the authorization server
+// (discoverAS uses httpc) or to any other origin: the transport checks every
+// redirect hop on its own.
+func (f *Flow) resourceClient() *http.Client {
+	endpoint, err := url.Parse(f.Endpoint)
+	if len(f.Headers) == 0 || err != nil {
+		return f.httpc()
+	}
+	c := *f.httpc()
+	base := c.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.Transport = &gateTransport{base: base, endpoint: endpoint, headers: f.Headers}
+	return &c
+}
+
+// gateTransport adds headers to requests for endpoint's origin only.
+type gateTransport struct {
+	base     http.RoundTripper
+	endpoint *url.URL
+	headers  http.Header
+}
+
+func (t *gateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if sameOrigin(r.URL, t.endpoint) {
+		r = r.Clone(r.Context()) // a RoundTripper must not modify the request
+		for k, vs := range t.headers {
+			for _, v := range vs {
+				r.Header.Add(k, v)
+			}
+		}
+	}
+	return t.base.RoundTrip(r)
+}
+
+// sameOrigin compares scheme, host and port (RFC 6454), a default port
+// spelled out or not.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		originPort(a) == originPort(b)
+}
+
+func originPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
 }
 
 func (f *Flow) debugf(format string, args ...any) {
@@ -473,27 +533,26 @@ func grantedScopes(respScope string, requested []string) []string {
 
 // Login runs the interactive browser flow unconditionally (CLI `mcpurl
 // login`), persisting the result. With Credentials it mints instead — no
-// browser.
+// browser. It discovers the way Token does: with no 401 in hand, discovery
+// asks the server for one (discoverPRM).
 func (f *Flow) Login(ctx context.Context) (*Token, error) {
 	canonical, err := Canonicalize(f.Endpoint)
 	if err != nil {
 		return nil, err
 	}
 
-	// Discovery may need the 401 challenge; probe the endpoint for one.
-	challenge := f.probeChallenge(ctx, canonical)
-	d, err := f.discover(ctx, challenge)
+	d, err := f.discover(ctx, "")
 	if err != nil {
 		return nil, err
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, key, err := f.ensureClient(ctx, challenge)
+	_, key, err := f.ensureClient(ctx, "")
 	if err == nil && f.foreignClient(d) {
 		err = f.dropClient(ctx, canonical, key, "registered at "+f.reg.Issuer+", not at "+d.AS.Issuer)
 		if errors.Is(err, errClientGone) {
-			_, key, err = f.ensureClient(ctx, challenge)
+			_, key, err = f.ensureClient(ctx, "")
 		}
 	}
 	if err != nil {
@@ -504,29 +563,32 @@ func (f *Flow) Login(ctx context.Context) (*Token, error) {
 	lockErr := WithLock(ctx, f.lockDir(), key, func() error {
 		var err error
 		if f.Credentials != nil {
-			out, err = f.mintAndSave(ctx, key, canonical, challenge)
+			out, err = f.mintAndSave(ctx, key, canonical, "")
 		} else {
-			out, err = f.loginAndSave(ctx, key, d, challenge)
+			out, err = f.loginAndSave(ctx, key, d, "")
 		}
 		return err
 	})
 	return out, lockErr
 }
 
-// probeChallenge POSTs a harmless request to collect the WWW-Authenticate
-// header (best effort — discovery falls back to well-known probing). The
-// body is deliberately empty: auth middleware challenges before parsing.
-func (f *Flow) probeChallenge(ctx context.Context, canonical string) string {
+// probeChallenge is the spec's "unauthenticated MCP request": a POST to
+// collect the WWW-Authenticate header (best effort — discovery falls back to
+// the well-known URIs). The body is deliberately empty: auth middleware
+// challenges before parsing; one that parses first answers 400 without a
+// header, and the fallback runs as before. Returns the header ("" = none) and
+// what answered, for the error should discovery find nothing.
+func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge, answer string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, canonical, nil)
 	if err != nil {
-		return ""
+		return "", "probe POST: " + err.Error()
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := f.httpc().Do(req)
+	resp, err := f.resourceClient().Do(req)
 	if err != nil {
-		return ""
+		return "", "probe POST: " + err.Error()
 	}
-	challenge := resp.Header.Get("WWW-Authenticate")
+	challenge = resp.Header.Get("WWW-Authenticate")
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, probeBodyLimit))
 	resp.Body.Close()
 	// The probe's own 401 explains as much as the bridge's does — dropping it
@@ -535,7 +597,7 @@ func (f *Flow) probeChallenge(ctx context.Context, canonical string) string {
 	// only the logged copy is redacted, discovery still gets the raw header.
 	f.debugf("challenge probe → %d, WWW-Authenticate: %q, body: %.512q",
 		resp.StatusCode, redact.Tokens(challenge), redact.Tokens(string(body)))
-	return challenge
+	return challenge, fmt.Sprintf("probe POST → %d", resp.StatusCode)
 }
 
 // probeBodyLimit doubles as the keep-alive drain bound (see drainBody).

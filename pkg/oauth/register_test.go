@@ -286,7 +286,6 @@ func TestLoginRegisters(t *testing.T) {
 	dir := t.TempDir()
 	var logins atomic.Int32
 	f := newDCRFlow(t, as, dir, &logins)
-	f.Endpoint = as.srv.URL + "/mcp" // the challenge probe stays local
 	canonical, _ := Canonicalize(f.Endpoint)
 	require.NoError(t, f.clients().Save(Key(canonical, testRedirectURI),
 		&Registration{ClientID: "old-client", Issuer: "https://old.example.com", RedirectURI: testRedirectURI}))

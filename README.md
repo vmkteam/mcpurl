@@ -201,9 +201,10 @@ it. Without a secret service (no D-Bus on a server) tokens land in plain
 
 ## How auth works
 
-On the first `401` mcpurl discovers the authorization server (RFC 9728
-`WWW-Authenticate`/well-known → RFC 8414 / OIDC metadata), validates the
-issuer and resource identifiers, refuses PKCE-less servers, and runs the
+When it needs a token, mcpurl discovers the authorization server (RFC 9728
+`WWW-Authenticate` of the server's `401` → well-known fallback → RFC 8414 /
+OIDC metadata), validates the issuer and resource identifiers, refuses
+PKCE-less servers, and runs the
 Authorization Code + PKCE (S256) flow through your browser with the RFC 8707
 `resource` parameter. Without a configured client_id it registers itself
 first (RFC 7591 dynamic client registration, when the server advertises a
@@ -258,6 +259,13 @@ points.
   bound to the application, and a wrong or expired app password — the error
   lists all three. The refusal is remembered for 30 s (or until the secret
   changes), so fix the IdP side and wait, or rotate the secret.
+- `protected resource metadata not found for …`? The lines below it say what
+  each attempt got. `probe POST → 403, no WWW-Authenticate`: something in
+  front of the server refuses it — a gate that wants a header goes in the
+  profile `headers`, which discovery sends to the server's own origin too.
+  `200 text/html, not a metadata document`: the host's web app answers that
+  well-known path, so the server must name its metadata in the 401's
+  `resource_metadata` — or pin `issuer` in the profile.
 - `… names authorization server X, but the profile pins issuer Y`? The
   server's metadata points at another IdP than the profile's `issuer`: fix
   whichever is wrong — the service account's secret goes to the configured
