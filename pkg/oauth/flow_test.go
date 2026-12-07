@@ -59,6 +59,14 @@ type fakeAS struct {
 	ccBasicSecret    string     // decoded HTTP Basic password of the last mint (guarded by mu)
 }
 
+// writeJSON answers like a metadata endpoint must (RFC 8414 §3.2, RFC 9728
+// §3.2): with application/json. Without the header net/http sniffs the body
+// as text/plain, and discovery rightly refuses it.
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
 func newFakeAS(t *testing.T) *fakeAS {
 	f := &fakeAS{currentRefresh: "refresh-0", expiresIn: 1, clients: map[string]bool{}}
 	mux := http.NewServeMux()
@@ -80,7 +88,7 @@ func newFakeAS(t *testing.T) *fakeAS {
 			delete(md, "authorization_endpoint")
 			delete(md, "code_challenge_methods_supported")
 		}
-		json.NewEncoder(w).Encode(md)
+		writeJSON(w, md)
 	})
 	mux.HandleFunc("/register", f.register)
 	mux.HandleFunc("/.well-known/oauth-protected-resource/mcp", func(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +96,7 @@ func newFakeAS(t *testing.T) *fakeAS {
 			http.NotFound(w, r)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, map[string]any{
 			"resource":              f.srv.URL + "/mcp",
 			"authorization_servers": []string{f.prmAS},
 			"scopes_supported":      []string{"openid", "entitlements"},

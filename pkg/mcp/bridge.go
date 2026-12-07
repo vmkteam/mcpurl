@@ -383,9 +383,10 @@ func (b *Bridge) synthesizeError(msg []byte, cause error) {
 		return
 	}
 	// The error's own text is the message: HTTPError/AuthError already render
-	// the status plus whatever the server said on one line, and a transport
-	// or stream failure says more than a constant would. This is the only
-	// thing an MCP client gets to show.
+	// the status plus whatever the server said — one line, except a failed
+	// discovery, which lists every attempt — and a transport or stream
+	// failure says more than a constant would. This is the only thing an MCP
+	// client gets to show.
 	out, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      meta.ID,

@@ -60,8 +60,11 @@ type prMetadata struct {
 
 // discovery is the cached result of the full chain.
 type discovery struct {
-	AS        *ASMetadata
-	PRMScopes []string
+	AS *ASMetadata
+	// ResourceScopes is what the MCP server asks for: the scope of the
+	// challenge discovery followed (the probe's when the caller had no 401 in
+	// hand), else its PRM scopes_supported.
+	ResourceScopes []string
 }
 
 // Canonicalize produces the RFC 8707 resource value for an MCP endpoint:
@@ -160,7 +163,12 @@ func parseChallenge(h string) bearerChallenge {
 	return c
 }
 
-func (f *Flow) fetchJSON(ctx context.Context, rawURL string, out any) error {
+// fetchJSON GETs a metadata document with c. RFC 9728 §3.2 and RFC 8414 §3.2
+// answer with a 200 and application/json; anything else is "not here", said
+// with the URL, status and media type. A host whose web app answers every
+// unknown path with its index.html and a 200 would otherwise reach the decoder
+// and come out as `invalid character '<'`, naming no URL at all.
+func fetchJSON(ctx context.Context, c *http.Client, rawURL string, out any) error {
 	if err := requireHTTPS(rawURL); err != nil {
 		return err
 	}
@@ -169,17 +177,62 @@ func (f *Flow) fetchJSON(ctx context.Context, rawURL string, out any) error {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := f.httpc().Do(req)
+	resp, err := c.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		drainBody(resp)
-		return fmt.Errorf("GET %s: HTTP %d", rawURL, resp.StatusCode)
+	defer drainBody(resp) // the decoder stops at the value's end: keep the connection reusable
+	switch {
+	case resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("GET %s: %s", rawURL, answered(resp))
+	case !jsonType(mediaType(resp)):
+		return fmt.Errorf("GET %s: %s, not a metadata document", rawURL, answered(resp))
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out); err != nil {
+		return fmt.Errorf("GET %s: bad JSON: %w", rawURL, err)
+	}
+	return nil
 }
+
+// mediaType is the response's Content-Type without parameters, lowercased.
+func mediaType(resp *http.Response) string {
+	mt, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return strings.ToLower(strings.TrimSpace(mt))
+}
+
+// jsonType accepts application/json and any structured +json syntax.
+func jsonType(mt string) bool {
+	return mt == "application/json" || strings.HasSuffix(mt, "+json")
+}
+
+// answered renders a response for a discovery error: status and media type.
+func answered(resp *http.Response) string {
+	if mt := mediaType(resp); mt != "" {
+		return fmt.Sprintf("%d %s", resp.StatusCode, mt)
+	}
+	return fmt.Sprintf("%d, no Content-Type", resp.StatusCode)
+}
+
+// notFoundError is a discovery step that found nothing: every candidate's
+// answer, one per line under the headline. Keeping only the last one is how an
+// HTML page at a well-known URI came out as `invalid character '<'`.
+type notFoundError struct {
+	what  string // "protected resource metadata not found for https://…"
+	tried []error
+}
+
+func (e *notFoundError) Error() string {
+	var b strings.Builder
+	b.WriteString(e.what)
+	b.WriteByte(':')
+	for _, err := range e.tried {
+		b.WriteString("\n  ")
+		b.WriteString(err.Error())
+	}
+	return b.String()
+}
+
+func (e *notFoundError) Unwrap() []error { return e.tried }
 
 // sameIssuer compares issuer identifiers ignoring a single trailing slash —
 // the one equality rule for the RFC 8414 mix-up defense and the pinned
@@ -197,43 +250,71 @@ func wellKnown(origin *url.URL, suffix, path string) string {
 	return u.String()
 }
 
-// discoverPRM runs step 1 of the chain: Protected Resource Metadata.
-// Returns the authorization server issuer plus PRM scopes.
+// discoverPRM runs step 1 of the chain: Protected Resource Metadata. The MCP
+// spec starts it from the server's 401: the resource_metadata URL in its
+// WWW-Authenticate first, the well-known URIs only as the fallback. A caller
+// with no 401 in hand — bridge start, a cold start that only has to refresh,
+// login, token, DeleteSession — gets one from the probe. A server that can
+// publish its metadata only through the header (a plugin on a host whose
+// /.well-known/ belongs to the web app) is then found on every path, not just
+// by login.
+//
+// Returns the authorization server and the scopes the server asks for: the
+// challenge's scope, authoritative per spec, else the PRM's scopes_supported.
+// On error the scopes are still the challenge's: the client_credentials grant
+// goes on without a document.
 func (f *Flow) discoverPRM(ctx context.Context, canonical, challenge string) (issuer string, scopes []string, err error) {
+	from := "401" // the caller's: a rejected MCP request
+	if challenge == "" {
+		challenge, from = f.probeChallenge(ctx, canonical)
+	}
+	ch := parseChallenge(challenge)
+	scopes = strings.Fields(ch.Scope)
+
+	var tried []error
+	switch {
+	case challenge == "":
+		tried = append(tried, errors.New(from+", no WWW-Authenticate"))
+	case ch.ResourceMetadata == "":
+		tried = append(tried, errors.New(from+", WWW-Authenticate without resource_metadata"))
+	}
+
+	// The challenge's URL first, then path-inserted and root well-known; a URL
+	// named twice is fetched once.
 	endpoint, _ := url.Parse(canonical)
-	metaURL := parseChallenge(challenge).ResourceMetadata
-
-	candidates := []string{}
-	if metaURL != "" {
-		candidates = append(candidates, metaURL)
+	var candidates []string
+	for _, c := range []string{ch.ResourceMetadata, wellKnown(endpoint, wkPRM, endpoint.Path), wellKnown(endpoint, wkPRM, "")} {
+		if c != "" && !slices.Contains(candidates, c) {
+			candidates = append(candidates, c)
+		}
 	}
-	if endpoint.Path != "" {
-		candidates = append(candidates, wellKnown(endpoint, wkPRM, endpoint.Path))
-	}
-	candidates = append(candidates, wellKnown(endpoint, wkPRM, ""))
 
-	var lastErr error
+	rc := f.resourceClient()
 	for _, c := range candidates {
 		var prm prMetadata
-		if err := f.fetchJSON(ctx, c, &prm); err != nil {
-			lastErr = err
+		if err := fetchJSON(ctx, rc, c, &prm); err != nil {
+			tried = append(tried, err)
 			continue
 		}
 		// RFC 9728 MUST: the document's resource equals our canonical URL.
-		res, err := Canonicalize(prm.Resource)
-		if err != nil || res != canonical {
-			lastErr = fmt.Errorf("PRM at %s declares resource %q, want %q", c, prm.Resource, canonical)
-			f.debugf("%v", lastErr)
+		declared, err := Canonicalize(prm.Resource)
+		if err != nil || declared != canonical {
+			err := fmt.Errorf("PRM at %s declares resource %q, want %q", c, prm.Resource, canonical)
+			f.debugf("%v", err)
+			tried = append(tried, err)
 			continue
 		}
 		if len(prm.AuthorizationServers) == 0 {
-			lastErr = fmt.Errorf("PRM at %s lists no authorization_servers", c)
+			tried = append(tried, fmt.Errorf("PRM at %s lists no authorization_servers", c))
 			continue
 		}
 		f.debugf("PRM found at %s, AS: %s", c, prm.AuthorizationServers[0])
-		return prm.AuthorizationServers[0], prm.ScopesSupported, nil
+		if len(scopes) == 0 {
+			scopes = prm.ScopesSupported
+		}
+		return prm.AuthorizationServers[0], scopes, nil
 	}
-	return "", nil, fmt.Errorf("protected resource metadata not found for %s: %w", canonical, lastErr)
+	return "", scopes, &notFoundError{what: "protected resource metadata not found for " + canonical, tried: tried}
 }
 
 // discoverAS runs step 2: AS metadata probes in spec order, with issuer
@@ -262,25 +343,26 @@ func (f *Flow) discoverAS(ctx context.Context, issuer string) (*ASMetadata, erro
 		}
 	}
 
-	var lastErr error
+	var tried []error
 	for _, p := range probes {
 		var md ASMetadata
-		if err := f.fetchJSON(ctx, p.url, &md); err != nil {
-			lastErr = err
+		if err := fetchJSON(ctx, f.httpc(), p.url, &md); err != nil {
+			tried = append(tried, err)
 			continue
 		}
 		// RFC 8414 §3.3 MUST: metadata issuer == requested issuer (mix-up
 		// defense). Compare ignoring a single trailing slash.
 		if !sameIssuer(md.Issuer, issuer) {
-			lastErr = fmt.Errorf("AS metadata at %s declares issuer %q, want %q", p.url, md.Issuer, issuer)
-			f.debugf("%v", lastErr)
+			err := fmt.Errorf("AS metadata at %s declares issuer %q, want %q", p.url, md.Issuer, issuer)
+			f.debugf("%v", err)
+			tried = append(tried, err)
 			continue
 		}
 		// The client_credentials grant talks to the token endpoint alone: an
 		// AS serving only machine clients may publish nothing else.
 		browser := f.Credentials == nil
 		if md.TokenEndpoint == "" || browser && md.AuthorizationEndpoint == "" {
-			lastErr = fmt.Errorf("AS metadata at %s lacks endpoints", p.url)
+			tried = append(tried, fmt.Errorf("AS metadata at %s lacks endpoints", p.url))
 			continue
 		}
 		if md.AuthorizationEndpoint != "" {
@@ -301,7 +383,7 @@ func (f *Flow) discoverAS(ctx context.Context, issuer string) (*ASMetadata, erro
 		f.debugf("AS metadata found at %s", p.url)
 		return &md, nil
 	}
-	return nil, fmt.Errorf("authorization server metadata not found for %s: %w", issuer, lastErr)
+	return nil, &notFoundError{what: "authorization server metadata not found for " + issuer, tried: tried}
 }
 
 // discover runs the full chain (with caching) and resolves scopes.
@@ -317,7 +399,7 @@ func (f *Flow) discover(ctx context.Context, challenge string) (*discovery, erro
 		return nil, err
 	}
 
-	issuer, prmScopes, err := f.resolveIssuer(ctx, canonical, challenge)
+	issuer, scopes, err := f.resolveIssuer(ctx, canonical, challenge)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +407,7 @@ func (f *Flow) discover(ctx context.Context, challenge string) (*discovery, erro
 	if err != nil {
 		return nil, err
 	}
-	f.disco = &discovery{AS: md, PRMScopes: prmScopes}
+	f.disco = &discovery{AS: md, ResourceScopes: scopes}
 	return f.disco, nil
 }
 
@@ -349,8 +431,8 @@ func (f *Flow) resolveIssuer(ctx context.Context, canonical, challenge string) (
 	named, scopes, err := f.discoverPRM(ctx, canonical, challenge)
 	switch {
 	case err != nil:
-		f.debugf("no usable protected resource metadata (%v): using the configured issuer, no PRM scopes", err)
-		return f.Issuer, nil, nil
+		f.debugf("no usable protected resource metadata (%v): using the configured issuer", err)
+		return f.Issuer, scopes, nil
 	case !sameIssuer(named, f.Issuer):
 		return "", nil, fmt.Errorf("%s names authorization server %s, but the profile pins issuer %s — fix whichever is wrong; the service account's secret goes to the configured issuer only", canonical, named, f.Issuer)
 	}
@@ -358,8 +440,9 @@ func (f *Flow) resolveIssuer(ctx context.Context, canonical, challenge string) (
 }
 
 // resolveScopes: flag/profile > WWW-Authenticate scope (authoritative per
-// spec) > PRM scopes_supported > pragmatic OIDC default > none; every
-// discovery-driven answer then passes through withOffline.
+// spec) > the resource's scopes (the challenge discovery followed, else PRM
+// scopes_supported) > pragmatic OIDC default > none; every discovery-driven
+// answer then passes through withOffline.
 func (f *Flow) resolveScopes(d *discovery, challenge string) []string {
 	if len(f.Scopes) > 0 {
 		return f.Scopes // explicit override: verbatim, omissions included
@@ -368,8 +451,8 @@ func (f *Flow) resolveScopes(d *discovery, challenge string) []string {
 	if scope := parseChallenge(challenge).Scope; scope != "" {
 		return withOffline(supported, strings.Fields(scope))
 	}
-	if len(d.PRMScopes) > 0 {
-		return withOffline(supported, d.PRMScopes)
+	if len(d.ResourceScopes) > 0 {
+		return withOffline(supported, d.ResourceScopes)
 	}
 	if d.AS.FromOIDC {
 		return withOffline(supported, []string{scopeOpenID, scopeProfile})

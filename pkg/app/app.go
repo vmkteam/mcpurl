@@ -211,7 +211,14 @@ func (a *App) store() oauth.Store { return oauth.NewStore(a.opts.NoKeychain) }
 // backend a token may have been saved to (oauth.ForgetStore).
 func (a *App) forgetStore() oauth.Store { return oauth.ForgetStore(a.opts.NoKeychain) }
 
-func (a *App) flow() *oauth.Flow { return a.flowFor(a.prof, a.store()) }
+// flow is the resolved profile's token flow. Its discovery requests to the
+// MCP server carry the same headers as the MCP traffic: a gate in front of the
+// server must let both through (oauth.Flow.Headers).
+func (a *App) flow() *oauth.Flow {
+	f := a.flowFor(a.prof, a.store())
+	f.Headers = a.headers
+	return f
+}
 
 // flowFor builds the token flow of any profile — logout --all and show walk
 // profiles other than the resolved one.

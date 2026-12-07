@@ -307,6 +307,7 @@ func fakeIDP(t *testing.T, token http.HandlerFunc) *httptest.Server {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json") // discovery refuses anything else
 		json.NewEncoder(w).Encode(map[string]any{
 			"issuer": srv.URL, "token_endpoint": srv.URL + "/token",
 			"authorization_endpoint": srv.URL + "/auth", "code_challenge_methods_supported": []string{"S256"},
