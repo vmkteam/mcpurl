@@ -47,7 +47,7 @@ var ErrUnknownTool = errors.New("unknown tool")
 // ToolRequest is what Call and Tools are asked for.
 type ToolRequest struct {
 	Tool    string          // Tools: "" = the server and all its tools
-	Args    json.RawMessage // Call: a JSON object (ParseToolArgs), sent byte for byte
+	Args    json.RawMessage // Call: a JSON object (ParseToolArgs)
 	JSON    bool            // print the server's JSON instead of a rendering
 	Timeout time.Duration   // of the whole command; 0 = none
 }
@@ -73,12 +73,10 @@ func ParseToolArgs(data []byte) (json.RawMessage, error) {
 // skipped blocks — goes to the message stream.
 func (a *App) Call(ctx context.Context, out io.Writer, r ToolRequest) error {
 	return a.session(ctx, methodCall+" "+r.Tool, r.Timeout, func(ctx context.Context, c *mcp.Caller, _ *mcp.Server) error {
-		name, err := json.Marshal(r.Tool)
-		if err != nil {
-			return err
-		}
-		params := slices.Concat([]byte(`{"name":`), name, []byte(`,"arguments":`), r.Args, []byte(`}`))
-		raw, err := c.Request(ctx, methodCall, params)
+		raw, err := c.Request(ctx, methodCall, struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}{r.Tool, r.Args})
 		var re *mcp.RPCError
 		if errors.As(err, &re) {
 			return a.toolError(r.Tool, methodCall+" "+r.Tool+": "+re.Error())
@@ -311,11 +309,7 @@ func listTools(ctx context.Context, c *mcp.Caller) ([]tool, error) {
 		Cursor string `json:"cursor,omitempty"`
 	}
 	for {
-		data, err := json.Marshal(params)
-		if err != nil {
-			return nil, err
-		}
-		raw, err := c.Request(ctx, methodList, data)
+		raw, err := c.Request(ctx, methodList, params)
 		if err != nil {
 			return nil, err
 		}

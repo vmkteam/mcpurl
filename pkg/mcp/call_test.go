@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -140,6 +141,21 @@ func TestRequestErrorForms(t *testing.T) {
 			assert.Equal(t, tt.rpc, errors.As(err, &re))
 		})
 	}
+}
+
+// MCP forbids a null id, and a notification has none at all.
+func TestRPCRequestEncode(t *testing.T) {
+	for want, r := range map[string]rpcRequest{
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`: {Method: "notifications/initialized"},
+		`{"jsonrpc":"2.0","id":7,"method":"m","params":{"b":9007199254740993,"a":"x<y && z"}}`: {
+			ID: 7, Method: "m", Params: json.RawMessage(`{"b": 9007199254740993, "a": "x<y && z"}`)},
+	} {
+		got, err := r.encode()
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got)) //nolint:testifylint // the text matters: numbers, key order, no escapes
+	}
+	_, err := rpcRequest{Method: "m", Params: json.RawMessage(`{`)}.encode()
+	require.Error(t, err)
 }
 
 func TestRPCErrorData(t *testing.T) {

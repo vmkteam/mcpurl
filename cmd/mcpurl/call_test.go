@@ -216,17 +216,20 @@ func cli(t *testing.T, stdin string, args ...string) (code int, stdout, stderr s
 }
 
 func TestCallArguments(t *testing.T) {
-	const args = `{"id": 9007199254740993,  "q":"a<b && c", "nested":{"z":1,"a":[1.0]}}`
+	const (
+		args = `{"id": 9007199254740993,  "q":"a<b  && c", "nested":{"z":1,"a":[1.0]}}`
+		sent = `{"id":9007199254740993,"q":"a<b  && c","nested":{"z":1,"a":[1.0]}}`
+	)
 	for _, tt := range []struct {
 		name  string
 		stdin string
 		args  []string
 		want  string
 	}{
-		{"inline", "", []string{args}, args},
-		{"stdin", args + "\n", []string{"-"}, args},
+		{"inline", "", []string{args}, sent},
+		{"stdin", args + "\n", []string{"-"}, sent},
 		{"none", "ignored", nil, "{}"},
-		{"flags around", "", []string{args, "-json"}, args},
+		{"flags around", "", []string{args, "-json"}, sent},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newStub(t, &stubMCP{answer: always(`"result":{"content":[{"type":"text","text":"ok"}]}`)})
@@ -234,7 +237,7 @@ func TestCallArguments(t *testing.T) {
 			assert.Equal(t, exitOK, code, stderr)
 			assert.Contains(t, stdout, "ok")
 			require.Len(t, s.params, 1)
-			assert.Equal(t, `{"name":"db \"q\"","arguments":`+tt.want+`}`, string(s.params[0]), "byte for byte")
+			assert.Equal(t, `{"name":"db \"q\"","arguments":`+tt.want+`}`, string(s.params[0])) //nolint:testifylint // the text matters: numbers, key order, no escapes
 			assert.JSONEq(t, `{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcpurl","version":"dev"}}`, string(s.initInfo))
 			assert.Equal(t, []string{"initialize", "notifications/initialized", "tools/call"}, s.requests(), "no session: no DELETE, and no GET stream")
 		})

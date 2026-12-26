@@ -69,15 +69,11 @@ func (e *RPCError) Error() string {
 
 // Handshake opens the session: initialize, then notifications/initialized.
 func (c *Caller) Handshake(ctx context.Context) (*Server, error) {
-	info, err := json.Marshal(map[string]any{
+	raw, err := c.Request(ctx, "initialize", map[string]any{
 		"protocolVersion": callerProtocol,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": callerName, "version": c.Version},
 	})
-	if err != nil {
-		return nil, err
-	}
-	raw, err := c.Request(ctx, "initialize", info)
 	var auth *AuthError
 	if errors.As(err, &auth) {
 		return nil, err // about the token, whatever request happened to need it
@@ -92,7 +88,7 @@ func (c *Caller) Handshake(ctx context.Context) (*Server, error) {
 		} `json:"serverInfo"`
 		Instructions string `json:"instructions"`
 	}
-	if err := json.Unmarshal(raw, &res); err != nil {
+	if err = json.Unmarshal(raw, &res); err != nil {
 		return nil, fmt.Errorf("initialize: unexpected result: %w", err)
 	}
 	version := negotiatedVersion(raw, callerProtocol)
@@ -100,7 +96,11 @@ func (c *Caller) Handshake(ctx context.Context) (*Server, error) {
 
 	// Like the bridge: a server that mishandles the notification still answers
 	// requests, and one that is gone fails the next request.
-	if err := c.Client.Post(ctx, rpcMessage("", "notifications/initialized", nil), func([]byte) {}); err != nil {
+	note, err := rpcRequest{Method: "notifications/initialized"}.encode()
+	if err != nil {
+		return nil, err
+	}
+	if err = c.Client.Post(ctx, note, func([]byte) {}); err != nil {
 		c.Client.debugf("initialized notification failed: %v", err)
 	}
 	return &Server{Name: res.ServerInfo.Name, Version: res.ServerInfo.Version,
@@ -108,17 +108,22 @@ func (c *Caller) Handshake(ctx context.Context) (*Server, error) {
 }
 
 // Request sends one request and returns its result, byte for byte as the
-// server sent it. params goes out as given, too. An error answer is an
+// server sent it. A json.RawMessage in params keeps its numbers and the order
+// of its keys. An error answer is an
 // *RPCError; a response that ends without an answer is an error as well, and
 // one that ctx cut short is its cause.
-func (c *Caller) Request(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+func (c *Caller) Request(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	c.id++
+	msg, err := rpcRequest{ID: c.id, Method: method, Params: params}.encode()
+	if err != nil {
+		return nil, err
+	}
 	id := strconv.Itoa(c.id)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var answer *rpcAnswer
-	err := c.Client.Post(ctx, rpcMessage(id, method, params), func(msg []byte) {
+	err = c.Client.Post(ctx, msg, func(msg []byte) {
 		if answer != nil {
 			return
 		}
@@ -187,22 +192,25 @@ func parseAnswer(msg []byte, id string) *rpcAnswer {
 	return &a
 }
 
-// rpcMessage builds a request, or a notification for an empty id. By hand:
-// encoding/json compacts and HTML-escapes a RawMessage, and the params are the
-// user's bytes.
-func rpcMessage(id, method string, params json.RawMessage) []byte {
+// rpcRequest is a JSON-RPC request, or a notification without an id.
+type rpcRequest struct {
+	Version string `json:"jsonrpc"`
+	ID      int    `json:"id,omitempty"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+// encode leaves <, > and & as they are: json.Marshal would escape them inside
+// a json.RawMessage, too, and make SQL unreadable in the server's log.
+func (r rpcRequest) encode() ([]byte, error) {
+	r.Version = "2.0"
 	var b bytes.Buffer
-	b.WriteString(`{"jsonrpc":"2.0",`)
-	if id != "" {
-		b.WriteString(`"id":` + id + `,`)
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
+		return nil, err
 	}
-	b.WriteString(`"method":"` + method + `"`)
-	if params != nil {
-		b.WriteString(`,"params":`)
-		b.Write(params)
-	}
-	b.WriteByte('}')
-	return b.Bytes()
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 // negotiatedVersion is the protocolVersion an initialize result names, or

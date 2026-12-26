@@ -126,8 +126,9 @@ mcpurl call @mysrv db_query '{"target":"main","queries":[{"sql":"select 1"}]}' |
 jq -n --rawfile q report.sql '{target:"main",queries:[{sql:$q}]}' | mcpurl call @mysrv db_query -
 ```
 
-- **Arguments** are one JSON object, sent to the server byte for byte; `-`
-  reads it from stdin, none at all means `{}`.
+- **Arguments** are one JSON object, numbers sent as they are written (no
+  int64 id turns into a float); `-` reads it from stdin, none at all means
+  `{}`.
 - **stdout is the answer** and nothing else: the text of the result, or its
   `structuredContent` when there is no text. Images and other blocks are
   skipped with a line on stderr; `--json` prints the whole result as the server
