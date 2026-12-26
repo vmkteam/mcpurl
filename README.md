@@ -92,6 +92,8 @@ mcpurl tools  <url | @profile> [tool]    the server's instructions and tools,
                                          or one tool with its schema
 mcpurl call   <url | @profile> <tool> ['<JSON object>' | -]
                                          call one tool, answer to stdout
+mcpurl rules  print | install | uninstall
+                                         tell Claude Code about call and tools
 mcpurl show   [name]                     list profiles / show one (no secrets)
 mcpurl claude-config <url | @profile>    print ready-to-paste client config
 mcpurl install   <url | @profile> [--client claude-desktop|cursor|windsurf]
@@ -146,6 +148,14 @@ tool without asking, allow that tool: `Bash(mcpurl call @mysrv db_query *)`.
 text of the command, and flags may come before the target
 (`mcpurl call -v @mysrv …`), so a *deny* rule of this kind protects nothing:
 access control belongs to the server.
+
+An agent does not know the commands exist until something tells it.
+`mcpurl rules install` adds a short block to `~/.claude/CLAUDE.md`, the global
+rules of Claude Code: when to use them, what the exit codes mean, the names of
+your profiles. Only the text between its two markers is ever touched,
+`mcpurl install` and `uninstall` keep the profile list in it current, and
+`mcpurl rules uninstall` takes it out again. For any other agent paste the
+output of `mcpurl rules print`.
 
 ## Profiles
 

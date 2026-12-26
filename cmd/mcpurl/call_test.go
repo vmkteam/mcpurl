@@ -695,3 +695,24 @@ func TestHintFlags(t *testing.T) {
 	assert.Contains(t, stderr, `see: mcpurl tools --allow-http '--client-id=a b' --no-oauth @mysrv 'it'\''s'`+"\n")
 	assert.NotContains(t, stderr, "secret")
 }
+
+func TestRulesCommand(t *testing.T) {
+	newStub(t, &stubMCP{}) // a home of its own, two profiles
+	code, stdout, stderr := cli(t, "", "rules", "print")
+	assert.Equal(t, exitOK, code)
+	assert.Contains(t, stdout, "Profiles: @mysrv, @static\n")
+	assert.Empty(t, stderr)
+
+	for _, args := range [][]string{{"rules"}, {"rules", "nope"}, {"rules", "print", "more"}, {"rules", "install"}} {
+		code, stdout, stderr = cli(t, "", args...)
+		assert.Equal(t, exitUsage, code, "%v", args) // install: no Claude Code in this home
+		assert.Empty(t, stdout)
+		assert.Contains(t, stderr, "mcpurl rules print")
+	}
+
+	require.NoError(t, os.Mkdir(filepath.Join(os.Getenv("HOME"), ".claude"), 0o700))
+	code, _, stderr = cli(t, "", "rules", "install")
+	assert.Equal(t, exitOK, code, stderr)
+	code, _, stderr = cli(t, "", "rules", "uninstall")
+	assert.Equal(t, exitOK, code, stderr)
+}

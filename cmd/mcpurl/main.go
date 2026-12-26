@@ -59,6 +59,8 @@ func run(args []string) int {
 		return cmdCall(args[1:])
 	case "tools":
 		return cmdTools(args[1:])
+	case "rules":
+		return cmdRules(args[1:])
 	case "show":
 		return cmdShow(args[1:])
 	case "claude-config":
@@ -94,6 +96,9 @@ Usage:
   mcpurl call   [flags] <url | @profile> <tool> ['<JSON object>' | -]
                                            call one tool, answer to stdout
                                            ("-" reads the arguments from stdin)
+  mcpurl rules  print | install | uninstall
+                                           tell Claude Code about call and tools:
+                                           a block in ~/.claude/CLAUDE.md
   mcpurl show   [name]                     list profiles / show one (no secrets)
   mcpurl claude-config <url | @profile>    print MCP client config snippets
   mcpurl install   [flags] <url | @profile>
@@ -441,6 +446,30 @@ func cmdUninstall(args []string) int {
 		return fail(exitUsage, err)
 	}
 	if err := a.Uninstall(*client, name); err != nil {
+		return fail(exitUsage, err)
+	}
+	return exitOK
+}
+
+func cmdRules(args []string) int {
+	if len(args) != 1 {
+		return fail(exitUsage, errors.New("usage: mcpurl rules print | install | uninstall"))
+	}
+	a, err := app.New(app.Options{}, os.Stderr)
+	if err != nil {
+		return fail(exitUsage, err)
+	}
+	switch args[0] {
+	case "print":
+		err = a.PrintRules(os.Stdout)
+	case "install":
+		err = a.InstallRules()
+	case "uninstall":
+		err = a.UninstallRules()
+	default:
+		err = fmt.Errorf("unknown command %q: want mcpurl rules print | install | uninstall", args[0])
+	}
+	if err != nil {
 		return fail(exitUsage, err)
 	}
 	return exitOK
