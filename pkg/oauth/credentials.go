@@ -104,10 +104,12 @@ func (f *Flow) mintAndSave(ctx context.Context, key, canonical, challenge string
 	var te *tokenEndpointError
 	switch {
 	case errors.As(err, &te):
-		// Remember only what the AS said: a network error may be gone by the
-		// next request.
+		// Remember a refusal, not an outage: a network error or a proxy's 502
+		// may be gone by the next request.
 		err = f.mintError(d, te, secret)
-		f.mintFail = &mintFailure{err: err, secret: sum, until: time.Now().Add(mintRetryAfter)}
+		if !te.outage() {
+			f.mintFail = &mintFailure{err: err, secret: sum, until: time.Now().Add(mintRetryAfter)}
+		}
 		return nil, err
 	case err != nil:
 		return nil, err

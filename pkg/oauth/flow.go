@@ -418,6 +418,12 @@ func (e *tokenEndpointError) Error() string {
 	return fmt.Sprintf("token endpoint HTTP %d (%s)", e.Status, e.Code)
 }
 
+// outage reports a 5xx that carries no OAuth error: the authorization server
+// did not get to answer, a proxy in front of it did.
+func (e *tokenEndpointError) outage() bool {
+	return e.Code == "" && e.Status >= http.StatusInternalServerError
+}
+
 // Is lets errors.Is match the error codes obtain acts on.
 func (e *tokenEndpointError) Is(target error) bool {
 	return (target == errInvalidGrant || target == errInvalidClient) && e.Code == target.Error()
