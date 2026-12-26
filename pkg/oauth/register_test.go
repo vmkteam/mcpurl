@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -482,4 +483,48 @@ func TestRegistrationRedirectNotFollowed(t *testing.T) {
 	require.ErrorContains(t, err, "redirect to "+other.URL+"/register not followed")
 	assert.Zero(t, elsewhere.Load())
 	assert.Zero(t, logins.Load())
+}
+
+// Unattended, a client the server no longer knows ends in ErrLoginRequired with
+// nothing registered; and metadata that names another authorization server —
+// wrong for a while, perhaps — costs the user neither client nor token.
+func TestNoInteractiveKeepsClient(t *testing.T) {
+	setup := func(t *testing.T) (as *fakeAS, f *Flow, dir string, logins *atomic.Int32) {
+		as, dir, logins = newFakeAS(t), t.TempDir(), new(atomic.Int32)
+		as.dcr = true
+		first := newDCRFlow(t, as, dir, logins)
+		_, err := first.Token(context.Background(), "", "")
+		require.NoError(t, err)
+		seedToken(t, first) // expired, so that the next flow has to act
+		f = newDCRFlow(t, as, dir, logins)
+		f.NoInteractive = true
+		return as, f, dir, logins
+	}
+
+	t.Run("forgotten by the server", func(t *testing.T) {
+		as, f, dir, logins := setup(t)
+		as.mu.Lock()
+		clear(as.clients)
+		as.mu.Unlock()
+		said := captureOutput(f)
+		_, err := f.Token(context.Background(), "", "")
+		require.ErrorIs(t, err, ErrLoginRequired)
+		assert.Nil(t, loadRegistration(t, dir, f.Endpoint))
+		assert.Contains(t, strings.Join(said(), "\n"), "the next login registers anew")
+		assert.EqualValues(t, 1, logins.Load())
+		assert.EqualValues(t, 1, as.registrations.Load())
+	})
+
+	t.Run("another authorization server", func(t *testing.T) {
+		_, f, dir, logins := setup(t)
+		other := newFakeAS(t)
+		f.Issuer = other.srv.URL
+		_, err := f.Token(context.Background(), "", "")
+		require.ErrorIs(t, err, ErrLoginRequired)
+		assert.NotNil(t, loadRegistration(t, dir, f.Endpoint), "kept")
+		_, err = f.Store.Load(flowKey(f))
+		require.NoError(t, err, "kept")
+		assert.EqualValues(t, 1, logins.Load())
+		assert.Zero(t, other.refreshCalls.Load())
+	})
 }

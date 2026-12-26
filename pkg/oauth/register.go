@@ -124,6 +124,11 @@ func (f *Flow) ensureClient(ctx context.Context, challenge string) (canonical, k
 		// redirect — a browser-login client, not a service account's.
 		return "", "", errors.New("client_credentials needs a configured client_id: dynamic registration is for browser logins")
 	}
+	if f.NoInteractive {
+		// No client means no token either: a registration would only leave a
+		// client behind at the authorization server.
+		return "", "", ErrLoginRequired
+	}
 	d, err := f.discover(ctx, challenge)
 	if err != nil {
 		return "", "", err
@@ -182,7 +187,7 @@ func (f *Flow) register(ctx context.Context, d *discovery) (*Registration, error
 	req.Header.Set("Accept", "application/json")
 	resp, err := f.httpc().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("client registration at %s: %w", endpoint, gate.Cause(err))
+		return nil, transportError{fmt.Errorf("client registration at %s: %w", endpoint, gate.Cause(err))}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -232,7 +237,11 @@ func (f *Flow) foreignClient(d *discovery) bool {
 // may have replaced it already, and that one is good.
 func (f *Flow) dropClient(ctx context.Context, canonical, key, why string) error {
 	gone := f.reg
-	f.warnf("dropping client registration %s (%s); registering anew", gone.ClientID, why)
+	next := "registering anew"
+	if f.NoInteractive {
+		next = "the next login registers anew"
+	}
+	f.warnf("dropping client registration %s (%s); %s", gone.ClientID, why, next)
 	if err := f.Store.Delete(key); err != nil {
 		f.debugf("deleting token of the dropped client: %v", err)
 	}

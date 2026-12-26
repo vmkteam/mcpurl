@@ -12,8 +12,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -34,6 +36,7 @@ const (
 	exitTransport = 1
 	exitUsage     = 2
 	exitAuth      = 3
+	exitTool      = 4 // call: the tool answered with an error
 )
 
 func main() {
@@ -52,6 +55,12 @@ func run(args []string) int {
 		return cmdLogout(args[1:])
 	case "token":
 		return cmdToken(args[1:])
+	case "call":
+		return cmdCall(args[1:])
+	case "tools":
+		return cmdTools(args[1:])
+	case "rules":
+		return cmdRules(args[1:])
 	case "show":
 		return cmdShow(args[1:])
 	case "claude-config":
@@ -81,6 +90,15 @@ Usage:
                                            (client_credentials: mint a token)
   mcpurl logout <url | @profile | --all>   drop stored tokens and client registration
   mcpurl token  [flags] <url | @profile>   print access_token (refreshed or re-minted)
+  mcpurl tools  [flags] <url | @profile> [tool]
+                                           the server's instructions and tools,
+                                           or one tool with its schema
+  mcpurl call   [flags] <url | @profile> <tool> ['<JSON object>' | -]
+                                           call one tool, answer to stdout
+                                           ("-" reads the arguments from stdin)
+  mcpurl rules  print | install | uninstall
+                                           tell Claude Code about call and tools:
+                                           a block in ~/.claude/CLAUDE.md
   mcpurl show   [name]                     list profiles / show one (no secrets)
   mcpurl claude-config <url | @profile>    print MCP client config snippets
   mcpurl install   [flags] <url | @profile>
@@ -94,6 +112,9 @@ Usage:
 Profiles: ~/.config/mcpurl/config.toml (MCPURL_CONFIG overrides). The "@" is
 optional everywhere — "@mysrv" and "mysrv" are the same target. Run
 'mcpurl <cmd> -h' for flags.
+
+Exit codes: 0 ok, 1 server unreachable or timeout, 2 usage or bad profile,
+3 login required or refused, 4 the called tool returned an error.
 
 Service accounts (no browser): grant = "client_credentials" in the profile,
 with clientID, issuer, and username + passwordFile|passwordEnv (authentik) or
@@ -156,20 +177,28 @@ func newFlagSet(name string, o *app.Options) *flag.FlagSet {
 // parseTarget parses flags allowing the positional target anywhere:
 // `mcpurl @p -v` and `mcpurl -v @p` both work with stdlib flag.
 func parseTarget(fs *flag.FlagSet, args []string) (string, error) {
-	target := ""
-	rest := args
+	pos, err := parseArgs(fs, args, 1)
+	if err != nil || len(pos) == 0 {
+		return "", err
+	}
+	return pos[0], nil
+}
+
+// parseArgs is parseTarget for up to limit positionals.
+func parseArgs(fs *flag.FlagSet, args []string, limit int) ([]string, error) {
+	var pos []string
 	for {
-		if err := fs.Parse(rest); err != nil {
-			return "", err
+		if err := fs.Parse(args); err != nil {
+			return nil, err
 		}
 		if fs.NArg() == 0 {
-			return target, nil
+			return pos, nil
 		}
-		if target != "" {
-			return "", fmt.Errorf("unexpected argument %q", fs.Arg(0))
+		if len(pos) == limit {
+			return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 		}
-		target = fs.Arg(0)
-		rest = fs.Args()[1:]
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
 	}
 }
 
@@ -184,6 +213,11 @@ func setup(name string, args []string) (*app.App, error) {
 	if target == "" {
 		return nil, fmt.Errorf("usage: %s [flags] <url | @profile>", name)
 	}
+	return open(o, target)
+}
+
+// open builds the app for a command that talks to target.
+func open(o app.Options, target string) (*app.App, error) {
 	o.Target, o.Version = target, version
 	a, err := app.New(o, os.Stderr)
 	if err != nil {
@@ -204,13 +238,109 @@ func cmdBridge(args []string) int {
 	}
 	ctx, stop := signalCtx()
 	defer stop()
-	if err := a.Bridge(ctx, os.Stdin, os.Stdout); err != nil {
-		if app.IsAuthError(err) {
-			return fail(exitAuth, err)
-		}
-		return fail(exitTransport, err)
+	return exitCode(a.Bridge(ctx, os.Stdin, os.Stdout))
+}
+
+// defaultCallTimeout bounds call and tools as a whole: they run in scripts,
+// where nobody is there to press ^C.
+const defaultCallTimeout = 120 * time.Second
+
+// parseCall is setup for call and tools: a target, a tool and up to limit
+// positionals in all, of which the last may be missing. It returns those after
+// the tool. usage is the synopsis, for -h and for the error.
+func parseCall(usage string, args []string, limit int) (a *app.App, r app.ToolRequest, rest []string, err error) {
+	var o app.Options
+	fs := newFlagSet(appName, &o)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage:", usage)
+		fs.PrintDefaults()
 	}
-	return exitOK
+	fs.BoolVar(&r.JSON, "json", false, "print the server's JSON as it is")
+	fs.DurationVar(&r.Timeout, "call-timeout", defaultCallTimeout, "limit for the whole command once the arguments are read, 0 = none")
+	pos, err := parseArgs(fs, args, limit)
+	switch {
+	case err != nil:
+		return nil, r, nil, err
+	case len(pos) < limit-1 || slices.Contains(pos, ""):
+		return nil, r, nil, errors.New("usage: " + usage)
+	case r.Timeout < 0:
+		return nil, r, nil, errors.New("--call-timeout must not be negative")
+	}
+	o.HintFlags = hintFlags(fs)
+	if len(pos) > 1 {
+		r.Tool, rest = pos[1], pos[2:]
+	}
+	a, err = open(o, pos[0])
+	return a, r, rest, err
+}
+
+// hintFlags spells the flags that were given for app.Options.HintFlags. Not
+// the ones about this run alone — and not --header, whose value may be a
+// secret typed in place.
+func hintFlags(fs *flag.FlagSet) []string {
+	var flags []string
+	fs.Visit(func(f *flag.Flag) {
+		if slices.Contains([]string{"json", "call-timeout", "timeout", "no-sse", "v", "header"}, f.Name) {
+			return
+		}
+		s := "--" + f.Name
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !b.IsBoolFlag() || f.Value.String() != "true" {
+			s += "=" + f.Value.String()
+		}
+		flags = append(flags, s)
+	})
+	return flags
+}
+
+func cmdCall(args []string) int {
+	a, r, rest, err := parseCall("mcpurl call [flags] <url | @profile> <tool> ['<JSON object>' | -]", args, 3)
+	if err != nil {
+		return fail(exitUsage, err)
+	}
+	data := []byte("{}")
+	if len(rest) > 0 {
+		data = []byte(rest[0])
+	}
+	if string(data) == "-" {
+		if data, err = io.ReadAll(os.Stdin); err != nil {
+			return fail(exitUsage, fmt.Errorf("reading stdin: %w", err))
+		}
+	}
+	if r.Args, err = app.ParseToolArgs(data); err != nil {
+		return fail(exitUsage, err)
+	}
+	ctx, stop := signalCtx()
+	defer stop()
+	return exitCode(a.Call(ctx, os.Stdout, r))
+}
+
+func cmdTools(args []string) int {
+	a, r, _, err := parseCall("mcpurl tools [flags] <url | @profile> [tool]", args, 2)
+	if err != nil {
+		return fail(exitUsage, err)
+	}
+	ctx, stop := signalCtx()
+	defer stop()
+	return exitCode(a.Tools(ctx, os.Stdout, r))
+}
+
+// exitCode reports the outcome of a command that talks to the server, so that a
+// script can tell "fix the arguments" from "the server is down" from "somebody
+// has to log in".
+func exitCode(err error) int {
+	var te *app.ToolError
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.As(err, &te):
+		fmt.Fprintln(os.Stderr, te) // the tool speaking, not mcpurl
+		return exitTool
+	case errors.Is(err, app.ErrUnknownTool):
+		return fail(exitUsage, err)
+	case app.IsAuthError(err):
+		return fail(exitAuth, err)
+	}
+	return fail(exitTransport, err)
 }
 
 func cmdLogin(args []string) int {
@@ -291,14 +421,11 @@ func cmdInstall(args []string) int {
 	if target == "" {
 		return fail(exitUsage, errors.New("usage: mcpurl install [flags] <url | @profile>"))
 	}
-	o.Target, o.Version = target, version
-	a, err := app.New(o, os.Stderr)
+	// open checks the credentials as well: onboarding is where a mistyped
+	// secret path or variable is cheapest to catch — not on the MCP client's
+	// first start.
+	a, err := open(o, target)
 	if err != nil {
-		return fail(exitUsage, err)
-	}
-	// Onboarding is where a mistyped secret path or variable is cheapest to
-	// catch — not on the MCP client's first start.
-	if err := a.CheckCredentials(); err != nil {
 		return fail(exitUsage, err)
 	}
 	if err := a.Install(os.Stdout, *client, *name, *dryRun); err != nil {
@@ -319,6 +446,30 @@ func cmdUninstall(args []string) int {
 		return fail(exitUsage, err)
 	}
 	if err := a.Uninstall(*client, name); err != nil {
+		return fail(exitUsage, err)
+	}
+	return exitOK
+}
+
+func cmdRules(args []string) int {
+	if len(args) != 1 {
+		return fail(exitUsage, errors.New("usage: mcpurl rules print | install | uninstall"))
+	}
+	a, err := app.New(app.Options{}, os.Stderr)
+	if err != nil {
+		return fail(exitUsage, err)
+	}
+	switch args[0] {
+	case "print":
+		err = a.PrintRules(os.Stdout)
+	case "install":
+		err = a.InstallRules()
+	case "uninstall":
+		err = a.UninstallRules()
+	default:
+		err = fmt.Errorf("unknown command %q: want mcpurl rules print | install | uninstall", args[0])
+	}
+	if err != nil {
 		return fail(exitUsage, err)
 	}
 	return exitOK

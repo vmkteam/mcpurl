@@ -34,3 +34,7 @@ func TestTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestControls(t *testing.T) {
+	assert.Equal(t, "a[2J]52;c;x\n\tb — ж", Controls("a\x1b[2J\x1b]52;c;x\x07\r\n\tb\x7f\u009b — ж"))
+}

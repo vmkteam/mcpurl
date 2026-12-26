@@ -17,6 +17,7 @@ package redact
 import (
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // jwtRe matches a compact-serialization JWT/JWE: "eyJ" — the base64url of the
@@ -38,4 +39,17 @@ func Tokens(s string) string {
 		return s
 	}
 	return jwtRe.ReplaceAllString(s, "[redacted JWT]")
+}
+
+// Controls drops control characters except line breaks and tabs. JSON carries
+// an escape character as harmless text and decoding makes it a real one: on a
+// terminal the server's text could then clear the screen, retitle the window
+// or fill the clipboard.
+func Controls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, s)
 }

@@ -75,6 +75,9 @@ func (a *App) Install(w io.Writer, client, name string, dryRun bool) error {
 			return perr
 		}
 	}
+	if !dryRun {
+		a.refreshRules()
+	}
 	entryName := name
 	if entryName == "" {
 		entryName = profName
@@ -143,6 +146,7 @@ func (a *App) Uninstall(client, name string) error {
 	} else {
 		fmt.Fprintf(a.msg, "no profile @%s in %s\n", profName, a.cfg.Path)
 	}
+	a.refreshRules()
 	if !entryGone && !hadProfile {
 		return fmt.Errorf("nothing to remove: no entry %q in %s and no profile @%s in %s",
 			name, path, profName, a.cfg.Path)

@@ -40,6 +40,10 @@ type Options struct {
 	Verbose      bool
 	Version      string // build identity, logged on bridge start
 
+	// HintFlags are the command-line flags another command needs to reach the
+	// same server the same way, for the commands mcpurl tells the user to run.
+	HintFlags []string
+
 	ServiceAccount // client_credentials flags (-grant, -username, -password-file, …)
 }
 
@@ -49,8 +53,12 @@ var ErrStaticAuth = errors.New("static auth configured")
 
 // IsAuthError classifies err as an authentication failure (02-cli.md exit
 // code 3): a TokenProvider failure, or a 401 that bubbled out of the
-// handshake — the latter counts even without a TokenProvider (--no-oauth).
+// handshake — the latter counts even without a TokenProvider (--no-oauth). A
+// provider that could not reach the servers is no authentication failure.
 func IsAuthError(err error) bool {
+	if errors.Is(err, oauth.ErrTransport) {
+		return false
+	}
 	var ae *mcp.AuthError
 	var he *mcp.HTTPError
 	return errors.As(err, &ae) || (errors.As(err, &he) && he.Status == http.StatusUnauthorized)
@@ -199,15 +207,23 @@ func checkScheme(raw string, allowHTTP bool) error {
 }
 
 // tokenProvider picks static bearer / none / OAuth per the resolved config.
-// BearerEnv presence was validated in New.
-func (a *App) tokenProvider() mcp.TokenProvider {
+// BearerEnv presence was validated in New. unattended is for a command with
+// nobody at the browser: no login, ever.
+func (a *App) tokenProvider(unattended bool) mcp.TokenProvider {
 	if a.prof.BearerEnv != "" {
 		return mcp.StaticToken(BearerFromEnv(a.prof.BearerEnv))
 	}
 	if a.opts.NoOAuth {
 		return nil
 	}
-	return a.flow()
+	f := a.flow()
+	f.NoInteractive = unattended
+	return f
+}
+
+// client is the transport to the resolved profile's endpoint.
+func (a *App) client(tokens mcp.TokenProvider) *mcp.Client {
+	return &mcp.Client{Endpoint: a.prof.URL, HTTP: a.httpc, Tokens: tokens, Logf: a.logf}
 }
 
 // store is the token backend for this run (--no-keychain forces files).

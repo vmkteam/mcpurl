@@ -1,9 +1,10 @@
 // Package mcp is the MCP transport of mcpurl: the Streamable HTTP client
-// (client.go, sse.go) and the stdio Bridge pumping JSON-RPC lines between an
-// MCP client and the remote server. It is protocol-version-agnostic: the
+// (client.go, sse.go) and its two users, the stdio Bridge pumping JSON-RPC
+// lines between an MCP client and the remote server, and the Caller (call.go)
+// making requests of its own. The Bridge is protocol-version-agnostic: the
 // only JSON it reads is the handshake messages' method/params (routing), the
 // initialize result's protocolVersion, and — on error paths only — a failed
-// message's id for -32603 synthesis.
+// message's id for -32603 synthesis. The Caller speaks one version.
 package mcp
 
 import (
@@ -235,18 +236,10 @@ func (b *Bridge) handleInitialize(ctx context.Context, line []byte, protocolVer 
 // message (the initialize response); falls back to the requested version.
 func (b *Bridge) setProtocolVersion(msg []byte, fallback string) {
 	var resp struct {
-		Result struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		} `json:"result"`
+		Result json.RawMessage `json:"result"`
 	}
-	v := ""
-	if err := json.Unmarshal(msg, &resp); err == nil {
-		v = resp.Result.ProtocolVersion
-	}
-	if v == "" {
-		v = fallback
-	}
-	if v != "" {
+	json.Unmarshal(msg, &resp) //nolint:errcheck // no result: the fallback applies
+	if v := negotiatedVersion(resp.Result, fallback); v != "" {
 		b.Client.setProtocolVersion(v)
 	}
 }
