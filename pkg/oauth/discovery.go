@@ -163,12 +163,12 @@ func parseChallenge(h string) bearerChallenge {
 	return c
 }
 
-// fetchJSON GETs a metadata document with c. RFC 9728 §3.2 and RFC 8414 §3.2
+// fetchJSON GETs a metadata document. RFC 9728 §3.2 and RFC 8414 §3.2
 // answer with a 200 and application/json; anything else is "not here", said
 // with the URL, status and media type. A host whose web app answers every
 // unknown path with its index.html and a 200 would otherwise reach the decoder
 // and come out as `invalid character '<'`, naming no URL at all.
-func fetchJSON(ctx context.Context, c *http.Client, rawURL string, out any) error {
+func (f *Flow) fetchJSON(ctx context.Context, rawURL string, out any) error {
 	if err := requireHTTPS(rawURL); err != nil {
 		return err
 	}
@@ -177,7 +177,7 @@ func fetchJSON(ctx context.Context, c *http.Client, rawURL string, out any) erro
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := c.Do(req)
+	resp, err := f.httpc().Do(req)
 	if err != nil {
 		return err
 	}
@@ -289,10 +289,9 @@ func (f *Flow) discoverPRM(ctx context.Context, canonical, challenge string) (is
 		}
 	}
 
-	rc := f.resourceClient()
 	for _, c := range candidates {
 		var prm prMetadata
-		if err := fetchJSON(ctx, rc, c, &prm); err != nil {
+		if err := f.fetchJSON(ctx, c, &prm); err != nil {
 			tried = append(tried, err)
 			continue
 		}
@@ -346,7 +345,7 @@ func (f *Flow) discoverAS(ctx context.Context, issuer string) (*ASMetadata, erro
 	var tried []error
 	for _, p := range probes {
 		var md ASMetadata
-		if err := fetchJSON(ctx, f.httpc(), p.url, &md); err != nil {
+		if err := f.fetchJSON(ctx, p.url, &md); err != nil {
 			tried = append(tried, err)
 			continue
 		}

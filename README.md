@@ -186,7 +186,7 @@ it. Without a secret service (no D-Bus on a server) tokens land in plain
 | `--scopes "a,b"` | discovery | OAuth scopes override |
 | `--callback-port N` | `18075` | Loopback port for `http://127.0.0.1:N/callback`; register it in the IdP for a static client_id |
 | `--issuer URL` | — | Skip RFC 9728 discovery, use this authorization server |
-| `--header K:V` | — | Extra HTTP header, repeatable; `$VAR` expanded |
+| `--header K:V` | — | Extra HTTP header, repeatable; `$VAR` expanded. Sent to the server's origin only, never across a redirect elsewhere |
 | `--bearer-env NAME` | — | Static bearer from env (`MY_<NAME>` checked first); disables OAuth |
 | `--grant client_credentials` | browser login | Service account, no browser (see above) |
 | `--username NAME` | — | Service account name (authentik shape) |

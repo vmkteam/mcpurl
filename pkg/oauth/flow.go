@@ -33,8 +33,7 @@ type Flow struct {
 	Store        Store
 	Clients      *ClientStore // dynamic registrations; nil = ClientsDir()
 	LockDir      string       // default: LockDir()
-	HTTP         *http.Client // nil = http.DefaultClient
-	Headers      http.Header  // profile headers: on discovery requests to the MCP server's origin only (resourceClient)
+	HTTP         *http.Client // nil = http.DefaultClient; carries the profile headers (pkg/gate)
 	Logf         func(format string, args ...any)
 	Warnf        func(format string, args ...any) // operator-facing events; nil = Logf
 	Msg          io.Writer                        // user-facing output (browser hint); nil = stderr
@@ -122,65 +121,6 @@ func (f *Flow) tokenClient() *http.Client {
 	c := *f.httpc()
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &c
-}
-
-// resourceClient is httpc for discovery requests bound for the MCP server —
-// the challenge probe, the PRM GETs. They carry the profile headers when they
-// go to the endpoint's own origin: a gate in front of the server (a pre-auth
-// header at its reverse proxy, a 403 for everything without it) lets the MCP
-// traffic through and must let discovery through too. The header may be a
-// secret meant for that gate, so it never goes to the authorization server
-// (discoverAS uses httpc) or to any other origin: the transport checks every
-// redirect hop on its own.
-func (f *Flow) resourceClient() *http.Client {
-	endpoint, err := url.Parse(f.Endpoint)
-	if len(f.Headers) == 0 || err != nil {
-		return f.httpc()
-	}
-	c := *f.httpc()
-	base := c.Transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	c.Transport = &gateTransport{base: base, endpoint: endpoint, headers: f.Headers}
-	return &c
-}
-
-// gateTransport adds headers to requests for endpoint's origin only.
-type gateTransport struct {
-	base     http.RoundTripper
-	endpoint *url.URL
-	headers  http.Header
-}
-
-func (t *gateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if sameOrigin(r.URL, t.endpoint) {
-		r = r.Clone(r.Context()) // a RoundTripper must not modify the request
-		for k, vs := range t.headers {
-			for _, v := range vs {
-				r.Header.Add(k, v)
-			}
-		}
-	}
-	return t.base.RoundTrip(r)
-}
-
-// sameOrigin compares scheme, host and port (RFC 6454), a default port
-// spelled out or not.
-func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		originPort(a) == originPort(b)
-}
-
-func originPort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
 }
 
 func (f *Flow) debugf(format string, args ...any) {
@@ -584,7 +524,7 @@ func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge,
 		return "", "probe POST: " + err.Error()
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := f.resourceClient().Do(req)
+	resp, err := f.httpc().Do(req)
 	if err != nil {
 		return "", "probe POST: " + err.Error()
 	}

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -419,7 +421,7 @@ func TestFetchJSONRequiresJSON(t *testing.T) {
 	defer srv.Close()
 	get := func(ct, body string) error {
 		var out map[string]any
-		return fetchJSON(context.Background(), http.DefaultClient, srv.URL+"/?"+url.Values{"ct": {ct}, "body": {body}}.Encode(), &out)
+		return (&Flow{}).fetchJSON(context.Background(), srv.URL+"/?"+url.Values{"ct": {ct}, "body": {body}}.Encode(), &out)
 	}
 
 	for _, ct := range []string{"application/json", "application/json; charset=utf-8", "Application/JSON", "application/problem+json"} {
@@ -484,9 +486,10 @@ func (g *gateRecorder) requests() []string {
 	return slices.Clone(g.seen)
 }
 
-// Profile headers pass a gate in front of the MCP server for discovery too —
-// and go nowhere else: not to the authorization server, not to metadata on
-// another origin, not along a redirect away.
+// Discovery goes through the client the profile headers ride on (pkg/gate):
+// the probe and the PRM GETs pass a gate in front of the MCP server, while
+// the authorization server, metadata on another origin and a redirect away
+// get nothing.
 func TestDiscoveryProfileHeaders(t *testing.T) {
 	// run discovers through a recorder with the gate header set, after setup
 	// shaped the resource server; it returns every request the flow sent.
@@ -496,9 +499,10 @@ func TestDiscoveryProfileHeaders(t *testing.T) {
 		setup(rs, as.srv.URL)
 		f, _ := newHeaderOnlyFlow(t, as, rs, t.TempDir())
 		rec := &gateRecorder{}
-		f.HTTP = &http.Client{Transport: rec}
-		f.Headers = http.Header{"X-Gate": {"secret"}}
-		_, err := f.Token(context.Background(), "", "")
+		var err error
+		f.HTTP, err = gate.Client(&http.Client{Transport: rec}, rs.endpoint(), http.Header{"X-Gate": {"secret"}})
+		require.NoError(t, err)
+		_, err = f.Token(context.Background(), "", "")
 		require.NoError(t, err)
 		return as, rs, rec.requests()
 	}
@@ -538,13 +542,24 @@ func TestDiscoveryProfileHeaders(t *testing.T) {
 		assert.Contains(t, seen, "GET "+rs.srv.URL+"/plugins/p/.well-known/oauth-protected-resource gate=secret")
 		assert.Contains(t, seen, "GET "+other.URL+"/prm gate=")
 	})
-}
 
-func TestSameOrigin(t *testing.T) {
-	u := func(s string) *url.URL { v, _ := url.Parse(s); return v }
-	assert.True(t, sameOrigin(u("https://Host.example/a"), u("https://host.example:443/b")))
-	assert.True(t, sameOrigin(u("http://127.0.0.1:80/a"), u("http://127.0.0.1/b")))
-	assert.False(t, sameOrigin(u("https://host.example"), u("http://host.example")))
-	assert.False(t, sameOrigin(u("https://host.example"), u("https://host.example:8443")))
-	assert.False(t, sameOrigin(u("https://host.example"), u("https://other.example")))
+	// The gate stands in front of the whole host: an authorization server
+	// behind it is out of reach without the header, token requests included.
+	t.Run("authorization server on the same origin", func(t *testing.T) {
+		as := newFakeAS(t)
+		as.prmAS = as.srv.URL
+		f := newTestFlow(t, as, t.TempDir())
+		f.Endpoint, f.Issuer = as.srv.URL+"/mcp", ""
+		seedToken(t, f)
+		rec := &gateRecorder{}
+		var err error
+		f.HTTP, err = gate.Client(&http.Client{Transport: rec}, f.Endpoint, http.Header{"X-Gate": {"secret"}})
+		require.NoError(t, err)
+		_, err = f.Token(context.Background(), "", "")
+		require.NoError(t, err)
+
+		seen := rec.requests()
+		assert.Contains(t, seen, "GET "+as.srv.URL+"/.well-known/openid-configuration gate=secret")
+		assert.Contains(t, seen, "POST "+as.srv.URL+"/token gate=secret")
+	})
 }

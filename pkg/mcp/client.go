@@ -99,7 +99,6 @@ type Client struct {
 	Endpoint string
 	HTTP     *http.Client
 	Tokens   TokenProvider // nil = no Authorization header
-	Headers  http.Header   // extra headers (--header), applied to every request
 	Logf     func(format string, args ...any)
 
 	mu          sync.Mutex
@@ -154,12 +153,10 @@ func (c *Client) setProtocolVersion(v string) {
 	c.protocolVer = v
 }
 
+// prepare sets what every request carries. Profile headers are not added
+// here: they ride on the HTTP client (pkg/gate), which sends them to the
+// endpoint's origin only — on a redirect away too.
 func (c *Client) prepare(req *http.Request, token string) {
-	for k, vs := range c.Headers {
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
-	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
