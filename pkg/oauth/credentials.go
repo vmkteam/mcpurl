@@ -175,6 +175,9 @@ func (f *Flow) mint(ctx context.Context, d *discovery, canonical, challenge, sec
 // account not bound to the application and to a wrong password — so the
 // message lists them instead of guessing one.
 func (f *Flow) mintError(d *discovery, te *tokenEndpointError, secret string) error {
+	if te.Code == "" {
+		return fmt.Errorf("client_credentials grant for client %s failed: %w", f.clientID(), te)
+	}
 	said := te.Code
 	if te.Description != "" {
 		said += ": " + te.Description

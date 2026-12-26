@@ -32,6 +32,7 @@ type fakeAS struct {
 	alwaysInvalid  bool
 	expiresIn      int64
 	grantedScope   string // echoed as the response `scope` when set
+	tokenPage      int    // when set, the token endpoint answers this status with an HTML page
 
 	// Dynamic client registration (register_test.go): with dcr the AS
 	// advertises registration_endpoint, and its token endpoint answers
@@ -103,6 +104,12 @@ func newFakeAS(t *testing.T) *fakeAS {
 		})
 	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if f.tokenPage != 0 { // a proxy or an error page in front of the AS
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(f.tokenPage)
+			w.Write([]byte("<!doctype html><html><body>Bad Gateway</body></html>"))
+			return
+		}
 		r.ParseForm()
 		if r.Form.Get("grant_type") == GrantClientCredentials {
 			f.clientCredentials(w, r)
@@ -446,4 +453,30 @@ func TestNoTokenMaterialInLogs(t *testing.T) {
 			assert.NotContains(t, l, secret, "log line leaks token material")
 		}
 	}
+}
+
+// A token endpoint answer that is no OAuth response at all — a proxy's error
+// page, a wrong URL — must name the URL and what came back, not leave the
+// decoder's `invalid character '<'` alone.
+func TestTokenEndpointNonOAuthAnswer(t *testing.T) {
+	refresh := func(t *testing.T, status int) error {
+		as := newFakeAS(t)
+		as.tokenPage = status
+		f := newTestFlow(t, as, t.TempDir())
+		seedToken(t, f)
+		_, err := f.Token(context.Background(), "", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "token endpoint "+as.srv.URL+"/token: ")
+		return err
+	}
+
+	require.ErrorContains(t, refresh(t, http.StatusBadGateway), ": 502 text/html, not an OAuth error response")
+	require.ErrorContains(t, refresh(t, http.StatusOK), ": 200 text/html, bad JSON: invalid character '<'")
+
+	secret := "app-pass"
+	as := newCCAS(t, "svc", secret)
+	as.tokenPage = http.StatusBadGateway
+	_, err := newCCFlow(t, as, t.TempDir(), "svc", &secret).Token(context.Background(), "", "")
+	require.ErrorContains(t, err, "client_credentials grant for client test-client failed: token endpoint "+as.srv.URL+"/token: 502 text/html")
+	assert.NotContains(t, err.Error(), "the IdP does not say which of", "no OAuth code, no guessing at causes")
 }

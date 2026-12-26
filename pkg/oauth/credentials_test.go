@@ -400,8 +400,7 @@ func TestTokenEndpointRedirectNotFollowed(t *testing.T) {
 	as := newCCAS(t, "svc", secret)
 	as.ccRedirect = elsewhere.URL + "/collect"
 	_, err := newCCFlow(t, as, t.TempDir(), "svc", &secret).Token(context.Background(), "", "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "HTTP 307")
+	require.ErrorContains(t, err, "token endpoint "+as.srv.URL+"/token: 307")
 	assert.Zero(t, forwarded.Load(), "the form must not follow the redirect")
 }
 

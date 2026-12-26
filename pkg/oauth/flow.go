@@ -401,12 +401,20 @@ func (r *tokenResponse) expiry() time.Time {
 // tokenEndpointError is a refused token request (RFC 6749 §5.2). Description
 // is server free text: redact it before it reaches a message.
 type tokenEndpointError struct {
+	Endpoint    string
+	Answer      string // status and media type, as answered renders them
 	Status      int
 	Code        string // the `error` field; "" when the body is not an OAuth error
 	Description string
 }
 
+// Error names the OAuth error code. Without one, something other than the
+// authorization server answered — a proxy, an error page, a wrong URL — and
+// the URL with what came back is the diagnosis.
 func (e *tokenEndpointError) Error() string {
+	if e.Code == "" {
+		return fmt.Sprintf("token endpoint %s: %s, not an OAuth error response", e.Endpoint, e.Answer)
+	}
 	return fmt.Sprintf("token endpoint HTTP %d (%s)", e.Status, e.Code)
 }
 
@@ -445,15 +453,16 @@ func (f *Flow) postToken(ctx context.Context, endpoint string, form url.Values, 
 			ErrorDescription string `json:"error_description"`
 		}
 		_ = json.Unmarshal(body, &oe)
-		return nil, &tokenEndpointError{Status: resp.StatusCode, Code: oe.Error, Description: oe.ErrorDescription}
+		return nil, &tokenEndpointError{Endpoint: endpoint, Answer: answered(resp),
+			Status: resp.StatusCode, Code: oe.Error, Description: oe.ErrorDescription}
 	}
 
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
-		return nil, fmt.Errorf("bad token response: %w", err)
+		return nil, fmt.Errorf("token endpoint %s: %s, bad JSON: %w", endpoint, answered(resp), err)
 	}
 	if tr.AccessToken == "" {
-		return nil, errors.New("token response has no access_token")
+		return nil, fmt.Errorf("token endpoint %s: response has no access_token", endpoint)
 	}
 	return &tr, nil
 }
