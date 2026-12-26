@@ -104,10 +104,12 @@ func (f *Flow) mintAndSave(ctx context.Context, key, canonical, challenge string
 	var te *tokenEndpointError
 	switch {
 	case errors.As(err, &te):
-		// Remember only what the AS said: a network error may be gone by the
-		// next request.
+		// Remember a refusal, not an outage: a network error or a proxy's 502
+		// may be gone by the next request.
 		err = f.mintError(d, te, secret)
-		f.mintFail = &mintFailure{err: err, secret: sum, until: time.Now().Add(mintRetryAfter)}
+		if !te.outage() {
+			f.mintFail = &mintFailure{err: err, secret: sum, until: time.Now().Add(mintRetryAfter)}
+		}
 		return nil, err
 	case err != nil:
 		return nil, err
@@ -175,6 +177,9 @@ func (f *Flow) mint(ctx context.Context, d *discovery, canonical, challenge, sec
 // account not bound to the application and to a wrong password — so the
 // message lists them instead of guessing one.
 func (f *Flow) mintError(d *discovery, te *tokenEndpointError, secret string) error {
+	if te.Code == "" {
+		return fmt.Errorf("client_credentials grant for client %s failed: %w", f.clientID(), te)
+	}
 	said := te.Code
 	if te.Description != "" {
 		said += ": " + te.Description

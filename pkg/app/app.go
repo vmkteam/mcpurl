@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/mcp"
 	"github.com/vmkteam/mcpurl/pkg/oauth"
 )
@@ -99,7 +100,12 @@ func New(opts Options, msg io.Writer) (*App, error) {
 	if a.headers, err = buildHeaders(a.prof, opts); err != nil {
 		return nil, err
 	}
-	a.httpc = mcp.DefaultHTTPClient(opts.Timeout)
+	// Every request of this run — MCP traffic, discovery, token requests —
+	// goes through one client: profile headers reach the server's origin only,
+	// and redirects stay within the origin of the request.
+	if a.httpc, err = gate.Client(mcp.DefaultHTTPClient(opts.Timeout), a.prof.URL, a.headers); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 
@@ -211,14 +217,7 @@ func (a *App) store() oauth.Store { return oauth.NewStore(a.opts.NoKeychain) }
 // backend a token may have been saved to (oauth.ForgetStore).
 func (a *App) forgetStore() oauth.Store { return oauth.ForgetStore(a.opts.NoKeychain) }
 
-// flow is the resolved profile's token flow. Its discovery requests to the
-// MCP server carry the same headers as the MCP traffic: a gate in front of the
-// server must let both through (oauth.Flow.Headers).
-func (a *App) flow() *oauth.Flow {
-	f := a.flowFor(a.prof, a.store())
-	f.Headers = a.headers
-	return f
-}
+func (a *App) flow() *oauth.Flow { return a.flowFor(a.prof, a.store()) }
 
 // flowFor builds the token flow of any profile — logout --all and show walk
 // profiles other than the resolved one.

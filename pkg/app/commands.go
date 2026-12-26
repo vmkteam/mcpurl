@@ -22,7 +22,6 @@ func (a *App) Bridge(ctx context.Context, in io.Reader, out io.Writer) error {
 		Endpoint: a.prof.URL,
 		HTTP:     a.httpc,
 		Tokens:   a.tokenProvider(),
-		Headers:  a.headers,
 		Logf:     a.logf,
 	}
 	b := &mcp.Bridge{

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vmkteam/mcpurl/pkg/gate"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -452,4 +455,31 @@ func TestForgetCorruptRegistration(t *testing.T) {
 			assert.EqualValues(t, 1, as.registrations.Load())
 		})
 	}
+}
+
+// A registration that redirects to another origin is refused: that host would
+// choose the client_id the user then logs in with.
+func TestRegistrationRedirectNotFollowed(t *testing.T) {
+	var elsewhere atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		elsewhere.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"client_id":"from-elsewhere"}`))
+	}))
+	defer other.Close()
+	front := httptest.NewServer(http.RedirectHandler(other.URL+"/register", http.StatusTemporaryRedirect))
+	defer front.Close()
+
+	as := newFakeAS(t)
+	as.registrationURL = front.URL + "/register"
+	var logins atomic.Int32
+	f := newDCRFlow(t, as, t.TempDir(), &logins)
+	var err error
+	f.HTTP, err = gate.Client(&http.Client{}, f.Endpoint, nil)
+	require.NoError(t, err)
+
+	_, err = f.Token(context.Background(), "", "")
+	require.ErrorContains(t, err, "redirect to "+other.URL+"/register not followed")
+	assert.Zero(t, elsewhere.Load())
+	assert.Zero(t, logins.Load())
 }

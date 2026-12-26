@@ -52,7 +52,31 @@ func TestNewOptionOverridesProfile(t *testing.T) {
 	assert.Equal(t, "team-prod", a.headers.Get("X-Team"), "profile header env expansion")
 	assert.Equal(t, "prod", a.headers.Get("X-Extra"), "option header env expansion")
 	assert.Equal(t, "https://mcp.acme.example/mcp", a.prof.URL)
-	assert.Equal(t, a.headers, a.flow().Headers, "discovery passes the same gate as MCP traffic")
+}
+
+// Every request of a run shares one client, and the profile headers on it
+// reach the MCP server's origin only (pkg/gate): the bridge, discovery and
+// token requests alike.
+func TestHeadersReachServerOriginOnly(t *testing.T) {
+	writeConfig(t)
+	seen := func(got *string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { *got = r.Header.Get("X-Gate") }))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	var atServer, elsewhere string
+	server, other := seen(&atServer), seen(&elsewhere)
+
+	a, err := New(Options{Target: server.URL + "/mcp", Headers: []string{"X-Gate: secret"}}, io.Discard)
+	require.NoError(t, err)
+	assert.Same(t, a.httpc, a.flow().HTTP, "the token flow sends through the same client")
+	for _, u := range []string{server.URL + "/mcp", other.URL + "/token"} {
+		resp, err := a.httpc.Get(u)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+	assert.Equal(t, "secret", atServer)
+	assert.Empty(t, elsewhere)
 }
 
 func TestNewErrors(t *testing.T) {

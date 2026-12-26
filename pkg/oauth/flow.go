@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/redact"
 )
 
@@ -33,8 +34,7 @@ type Flow struct {
 	Store        Store
 	Clients      *ClientStore // dynamic registrations; nil = ClientsDir()
 	LockDir      string       // default: LockDir()
-	HTTP         *http.Client // nil = http.DefaultClient
-	Headers      http.Header  // profile headers: on discovery requests to the MCP server's origin only (resourceClient)
+	HTTP         *http.Client // nil = http.DefaultClient; carries the profile headers and the redirect rule (pkg/gate)
 	Logf         func(format string, args ...any)
 	Warnf        func(format string, args ...any) // operator-facing events; nil = Logf
 	Msg          io.Writer                        // user-facing output (browser hint); nil = stderr
@@ -122,65 +122,6 @@ func (f *Flow) tokenClient() *http.Client {
 	c := *f.httpc()
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &c
-}
-
-// resourceClient is httpc for discovery requests bound for the MCP server —
-// the challenge probe, the PRM GETs. They carry the profile headers when they
-// go to the endpoint's own origin: a gate in front of the server (a pre-auth
-// header at its reverse proxy, a 403 for everything without it) lets the MCP
-// traffic through and must let discovery through too. The header may be a
-// secret meant for that gate, so it never goes to the authorization server
-// (discoverAS uses httpc) or to any other origin: the transport checks every
-// redirect hop on its own.
-func (f *Flow) resourceClient() *http.Client {
-	endpoint, err := url.Parse(f.Endpoint)
-	if len(f.Headers) == 0 || err != nil {
-		return f.httpc()
-	}
-	c := *f.httpc()
-	base := c.Transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	c.Transport = &gateTransport{base: base, endpoint: endpoint, headers: f.Headers}
-	return &c
-}
-
-// gateTransport adds headers to requests for endpoint's origin only.
-type gateTransport struct {
-	base     http.RoundTripper
-	endpoint *url.URL
-	headers  http.Header
-}
-
-func (t *gateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if sameOrigin(r.URL, t.endpoint) {
-		r = r.Clone(r.Context()) // a RoundTripper must not modify the request
-		for k, vs := range t.headers {
-			for _, v := range vs {
-				r.Header.Add(k, v)
-			}
-		}
-	}
-	return t.base.RoundTrip(r)
-}
-
-// sameOrigin compares scheme, host and port (RFC 6454), a default port
-// spelled out or not.
-func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		originPort(a) == originPort(b)
-}
-
-func originPort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
 }
 
 func (f *Flow) debugf(format string, args ...any) {
@@ -461,13 +402,27 @@ func (r *tokenResponse) expiry() time.Time {
 // tokenEndpointError is a refused token request (RFC 6749 §5.2). Description
 // is server free text: redact it before it reaches a message.
 type tokenEndpointError struct {
+	Endpoint    string
+	Answer      string // status and media type, as answered renders them
 	Status      int
 	Code        string // the `error` field; "" when the body is not an OAuth error
 	Description string
 }
 
+// Error names the OAuth error code. Without one, something other than the
+// authorization server answered — a proxy, an error page, a wrong URL — and
+// the URL with what came back is the diagnosis.
 func (e *tokenEndpointError) Error() string {
+	if e.Code == "" {
+		return fmt.Sprintf("token endpoint %s: %s, not an OAuth error response", e.Endpoint, e.Answer)
+	}
 	return fmt.Sprintf("token endpoint HTTP %d (%s)", e.Status, e.Code)
+}
+
+// outage reports a 5xx that carries no OAuth error: the authorization server
+// did not get to answer, a proxy in front of it did.
+func (e *tokenEndpointError) outage() bool {
+	return e.Code == "" && e.Status >= http.StatusInternalServerError
 }
 
 // Is lets errors.Is match the error codes obtain acts on.
@@ -505,15 +460,16 @@ func (f *Flow) postToken(ctx context.Context, endpoint string, form url.Values, 
 			ErrorDescription string `json:"error_description"`
 		}
 		_ = json.Unmarshal(body, &oe)
-		return nil, &tokenEndpointError{Status: resp.StatusCode, Code: oe.Error, Description: oe.ErrorDescription}
+		return nil, &tokenEndpointError{Endpoint: endpoint, Answer: answered(resp),
+			Status: resp.StatusCode, Code: oe.Error, Description: oe.ErrorDescription}
 	}
 
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
-		return nil, fmt.Errorf("bad token response: %w", err)
+		return nil, fmt.Errorf("token endpoint %s: %s, bad JSON: %w", endpoint, answered(resp), err)
 	}
 	if tr.AccessToken == "" {
-		return nil, errors.New("token response has no access_token")
+		return nil, fmt.Errorf("token endpoint %s: response has no access_token", endpoint)
 	}
 	return &tr, nil
 }
@@ -584,9 +540,9 @@ func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge,
 		return "", "probe POST: " + err.Error()
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := f.resourceClient().Do(req)
+	resp, err := f.httpc().Do(req)
 	if err != nil {
-		return "", "probe POST: " + err.Error()
+		return "", "probe POST: " + gate.Cause(err).Error()
 	}
 	challenge = resp.Header.Get("WWW-Authenticate")
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, probeBodyLimit))

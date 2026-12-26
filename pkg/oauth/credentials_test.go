@@ -400,8 +400,7 @@ func TestTokenEndpointRedirectNotFollowed(t *testing.T) {
 	as := newCCAS(t, "svc", secret)
 	as.ccRedirect = elsewhere.URL + "/collect"
 	_, err := newCCFlow(t, as, t.TempDir(), "svc", &secret).Token(context.Background(), "", "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "HTTP 307")
+	require.ErrorContains(t, err, "token endpoint "+as.srv.URL+"/token: 307")
 	assert.Zero(t, forwarded.Load(), "the form must not follow the redirect")
 }
 
@@ -437,6 +436,36 @@ func TestClientCredentialsNetworkErrorNotRemembered(t *testing.T) {
 	tok, err := f.Token(context.Background(), "", "")
 	require.NoError(t, err)
 	assert.Equal(t, "minted-1", tok)
+}
+
+// A proxy's 5xx page is an outage like a network error: the next request
+// must reach the recovered server. Any other answer that is no OAuth error —
+// a wrong URL — is as lasting as a refusal and is remembered like one.
+func TestClientCredentialsOutageNotRemembered(t *testing.T) {
+	secret := "app-pass"
+	for status, remembered := range map[int]bool{
+		http.StatusInternalServerError: false,
+		http.StatusBadGateway:          false,
+		http.StatusServiceUnavailable:  false,
+		http.StatusNotFound:            true,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			as := newCCAS(t, "svc", secret)
+			as.tokenPage = status
+			f := newCCFlow(t, as, t.TempDir(), "svc", &secret)
+			_, err := f.Token(context.Background(), "", "")
+			require.ErrorContains(t, err, "not an OAuth error response")
+
+			as.tokenPage = 0 // the token endpoint is back
+			tok, err := f.Token(context.Background(), "", "")
+			if remembered {
+				require.ErrorContains(t, err, "repeated from memory")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "minted-1", tok)
+		})
+	}
 }
 
 // Dynamic registration creates a browser-login client: a service account

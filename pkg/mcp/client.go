@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/redact"
 )
 
@@ -97,9 +98,8 @@ var ErrSessionExpired = errors.New("session expired (HTTP 404)")
 // Client talks Streamable HTTP to one MCP endpoint.
 type Client struct {
 	Endpoint string
-	HTTP     *http.Client
+	HTTP     *http.Client  // its CheckRedirect decides where a token may follow (pkg/gate)
 	Tokens   TokenProvider // nil = no Authorization header
-	Headers  http.Header   // extra headers (--header), applied to every request
 	Logf     func(format string, args ...any)
 
 	mu          sync.Mutex
@@ -154,12 +154,10 @@ func (c *Client) setProtocolVersion(v string) {
 	c.protocolVer = v
 }
 
+// prepare sets what every request carries. Profile headers are not added
+// here: they ride on the HTTP client (pkg/gate), which sends them to the
+// endpoint's origin only — on a redirect away too.
 func (c *Client) prepare(req *http.Request, token string) {
-	for k, vs := range c.Headers {
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
-	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -218,7 +216,7 @@ func (c *Client) doAuthed(ctx context.Context, build func(token string) (*http.R
 		}
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("%s %s: %w", req.Method, c.Endpoint, err)
+			return nil, fmt.Errorf("%s %s: %w", req.Method, c.Endpoint, gate.Cause(err))
 		}
 		if resp.StatusCode/100 == 2 {
 			c.logResponse(req.Method, resp, nil)
@@ -542,7 +540,7 @@ func (c *Client) DeleteSession(ctx context.Context) {
 	c.prepare(req, token)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		c.debugf("DELETE session: %v", err)
+		c.debugf("DELETE session: %v", gate.Cause(err))
 		return
 	}
 	drain(resp)
