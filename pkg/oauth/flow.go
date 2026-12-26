@@ -31,13 +31,17 @@ type Flow struct {
 	Issuer       string   // override; skips RFC 9728
 	CallbackPort int
 	Credentials  *ClientCredentials // non-nil = client_credentials grant, no browser; needs ClientID
-	Store        Store
-	Clients      *ClientStore // dynamic registrations; nil = ClientsDir()
-	LockDir      string       // default: LockDir()
-	HTTP         *http.Client // nil = http.DefaultClient; carries the profile headers and the redirect rule (pkg/gate)
-	Logf         func(format string, args ...any)
-	Warnf        func(format string, args ...any) // operator-facing events; nil = Logf
-	Msg          io.Writer                        // user-facing output (browser hint); nil = stderr
+	// NoInteractive: never open a browser, for a command that runs unattended.
+	// Refresh and mint work as usual; where only a login is left, Token fails
+	// with ErrLoginRequired.
+	NoInteractive bool
+	Store         Store
+	Clients       *ClientStore // dynamic registrations; nil = ClientsDir()
+	LockDir       string       // default: LockDir()
+	HTTP          *http.Client // nil = http.DefaultClient; carries the profile headers and the redirect rule (pkg/gate)
+	Logf          func(format string, args ...any)
+	Warnf         func(format string, args ...any) // operator-facing events; nil = Logf
+	Msg           io.Writer                        // user-facing output (browser hint); nil = stderr
 
 	discoMu sync.Mutex
 	disco   *discovery
@@ -58,6 +62,10 @@ type Flow struct {
 	// loginFn replaces browserLogin in tests — the only way to the browser.
 	loginFn func(ctx context.Context, d *discovery, scopes []string) (*Token, error)
 }
+
+// ErrLoginRequired is Token's answer under NoInteractive when nothing but a
+// browser login would help.
+var ErrLoginRequired = errors.New("login required")
 
 // resourceKey is the shared prologue of every Flow entry point: canonical
 // endpoint URL, client_id, token-store key. Without a configured client_id
@@ -226,11 +234,22 @@ func (f *Flow) obtain(ctx context.Context, key, canonical, rejected, challenge s
 		return "", rejectionError(ch, checksIssued)
 	}
 
+	// Nothing to refresh leaves only the login, and four requests of discovery
+	// would not change that.
+	if f.NoInteractive && (stored == nil || stored.RefreshToken == "") {
+		return "", ErrLoginRequired
+	}
+
 	d, err := f.discover(ctx, challenge)
 	if err != nil {
 		return "", err
 	}
 	if f.foreignClient(d) {
+		if f.NoInteractive {
+			// Nothing is dropped behind the user's back: the metadata may be
+			// wrong for a while, and the login decides anyway.
+			return "", ErrLoginRequired
+		}
 		return "", f.dropClient(ctx, canonical, key, "registered at "+f.reg.Issuer+", not at "+d.AS.Issuer)
 	}
 
@@ -285,7 +304,7 @@ func (f *Flow) refreshable(stored *Token, d *discovery) bool {
 		return false
 	}
 	if stored.Issuer != "" && !sameIssuer(stored.Issuer, d.AS.Issuer) {
-		f.warnf("the stored refresh token was issued by %s, but discovery now names %s: not sending it there — a new login follows",
+		f.warnf("the stored refresh token was issued by %s, but discovery now names %s: not sending it there — a new login is needed",
 			stored.Issuer, d.AS.Issuer)
 		return false
 	}
@@ -323,6 +342,9 @@ func rejectionError(ch bearerChallenge, checks string) error {
 // loginAndSave runs the interactive flow (test hook aware), stamps and
 // persists the result — the single post-login bookkeeping site.
 func (f *Flow) loginAndSave(ctx context.Context, key string, d *discovery, challenge string) (*Token, error) {
+	if f.NoInteractive {
+		return nil, ErrLoginRequired
+	}
 	login := f.loginFn
 	if login == nil {
 		login = f.browserLogin
@@ -357,7 +379,16 @@ var (
 // refresh POSTs the refresh_token grant by hand: oauth2.TokenSource cannot
 // carry the RFC 8707 resource parameter, and we need rotated refresh tokens
 // surfaced verbatim.
+//
+// Once sent, the request outlives ctx for a while: the server may have spent
+// the old refresh token already, and the new one exists in this answer alone.
+// A command that times out right here must not cost the user a login.
 func (f *Flow) refresh(ctx context.Context, d *discovery, canonical string, stored *Token) (*Token, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := outlive(ctx, refreshGrace)
+	defer cancel()
 	tr, err := f.postToken(ctx, d.AS.TokenEndpoint, url.Values{
 		"grant_type":      {grantRefreshToken},
 		grantRefreshToken: {stored.RefreshToken},
@@ -425,8 +456,12 @@ func (e *tokenEndpointError) outage() bool {
 	return e.Code == "" && e.Status >= http.StatusInternalServerError
 }
 
-// Is lets errors.Is match the error codes obtain acts on.
+// Is lets errors.Is match the error codes obtain acts on, and any 5xx as
+// ErrTransport: no login cures it.
 func (e *tokenEndpointError) Is(target error) bool {
+	if target == ErrTransport {
+		return e.Status >= http.StatusInternalServerError
+	}
 	return (target == errInvalidGrant || target == errInvalidClient) && e.Code == target.Error()
 }
 
@@ -446,12 +481,12 @@ func (f *Flow) postToken(ctx context.Context, endpoint string, form url.Values, 
 	}
 	resp, err := f.tokenClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, transportError{err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, err
+		return nil, transportError{err}
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -534,15 +569,15 @@ func (f *Flow) Login(ctx context.Context) (*Token, error) {
 // challenges before parsing; one that parses first answers 400 without a
 // header, and the fallback runs as before. Returns the header ("" = none) and
 // what answered, for the error should discovery find nothing.
-func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge, answer string) {
+func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge string, answer error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, canonical, nil)
 	if err != nil {
-		return "", "probe POST: " + err.Error()
+		return "", fmt.Errorf("probe POST: %w", err)
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	resp, err := f.httpc().Do(req)
 	if err != nil {
-		return "", "probe POST: " + gate.Cause(err).Error()
+		return "", transportError{fmt.Errorf("probe POST: %w", gate.Cause(err))}
 	}
 	challenge = resp.Header.Get("WWW-Authenticate")
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, probeBodyLimit))
@@ -553,7 +588,11 @@ func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge,
 	// only the logged copy is redacted, discovery still gets the raw header.
 	f.debugf("challenge probe → %d, WWW-Authenticate: %q, body: %.512q",
 		resp.StatusCode, redact.Tokens(challenge), redact.Tokens(string(body)))
-	return challenge, fmt.Sprintf("probe POST → %d", resp.StatusCode)
+	answer = fmt.Errorf("probe POST → %d", resp.StatusCode)
+	if resp.StatusCode >= http.StatusInternalServerError {
+		answer = transportError{answer}
+	}
+	return challenge, answer
 }
 
 // probeBodyLimit doubles as the keep-alive drain bound (see drainBody).

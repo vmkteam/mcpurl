@@ -106,6 +106,7 @@ type Client struct {
 	sessionID   string
 	protocolVer string
 	lastEventID string
+	goodToken   string // the last one the server accepted
 }
 
 // DefaultHTTPClient returns a client with connect/TLS timeouts only — no
@@ -220,6 +221,9 @@ func (c *Client) doAuthed(ctx context.Context, build func(token string) (*http.R
 		}
 		if resp.StatusCode/100 == 2 {
 			c.logResponse(req.Method, resp, nil)
+			c.mu.Lock()
+			c.goodToken = token
+			c.mu.Unlock()
 			return resp, nil
 		}
 		// Buffer before anything reads: the log line here and the *HTTPError
@@ -319,7 +323,7 @@ func bodySummary(contentType string, body []byte) string {
 		return fmt.Sprintf("<%d bytes of %s>", len(body), contentType)
 	}
 	s := strings.Join(strings.Fields(string(body)), " ") // collapses newlines
-	s = redact.Tokens(s)
+	s = redact.Controls(redact.Tokens(s))
 	if len(s) > bodyLineLimit {
 		s = s[:bodyLineLimit] + "…"
 	}
@@ -523,16 +527,15 @@ func (c *Client) listenOnce(ctx context.Context, deliver func([]byte)) error {
 
 // DeleteSession best-effort terminates the session (405 is allowed by spec).
 func (c *Client) DeleteSession(ctx context.Context) {
-	c.mu.Lock()
-	id := c.sessionID
-	c.mu.Unlock()
-	if id == "" {
+	if c.session() == "" {
 		return
 	}
-	token, err := c.token(ctx, "", "")
-	if err != nil {
-		return
+	if token, err := c.token(ctx, "", ""); err == nil {
+		c.deleteSession(ctx, token)
 	}
+}
+
+func (c *Client) deleteSession(ctx context.Context, token string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.Endpoint, nil)
 	if err != nil {
 		return

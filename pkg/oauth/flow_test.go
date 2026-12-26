@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -480,3 +481,96 @@ func TestTokenEndpointNonOAuthAnswer(t *testing.T) {
 	require.ErrorContains(t, err, "client_credentials grant for client test-client failed: token endpoint "+as.srv.URL+"/token: 502 text/html")
 	assert.NotContains(t, err.Error(), "the IdP does not say which of", "no OAuth code, no guessing at causes")
 }
+
+// Unattended, every road to a browser ends in ErrLoginRequired: no token, a
+// refresh the server refuses, no client at all.
+func TestNoInteractive(t *testing.T) {
+	flow := func(t *testing.T, as *fakeAS) *Flow {
+		f := newTestFlow(t, as, t.TempDir())
+		f.NoInteractive = true
+		f.loginFn = func(context.Context, *discovery, []string) (*Token, error) {
+			t.Error("the login must not start")
+			return nil, errors.New("login")
+		}
+		return f
+	}
+
+	t.Run("no token", func(t *testing.T) {
+		_, err := flow(t, newFakeAS(t)).Token(context.Background(), "", "")
+		require.ErrorIs(t, err, ErrLoginRequired)
+	})
+
+	t.Run("refresh works", func(t *testing.T) {
+		f := flow(t, newFakeAS(t))
+		seedToken(t, f)
+		tok, err := f.Token(context.Background(), "", "")
+		require.NoError(t, err)
+		assert.Equal(t, "access-1", tok)
+	})
+
+	t.Run("refresh refused", func(t *testing.T) {
+		as := newFakeAS(t)
+		as.alwaysInvalid = true
+		f := flow(t, as)
+		seedToken(t, f)
+		_, err := f.Token(context.Background(), "", "")
+		require.ErrorIs(t, err, ErrLoginRequired)
+	})
+
+	t.Run("no client", func(t *testing.T) {
+		as := newFakeAS(t)
+		as.dcr = true
+		f := flow(t, as)
+		f.ClientID = ""
+		_, err := f.Token(context.Background(), "", "")
+		require.ErrorIs(t, err, ErrLoginRequired)
+		assert.Zero(t, as.registrations.Load(), "nothing is registered")
+	})
+}
+
+// A command may run out of time while the authorization server is rotating the
+// refresh token. The old one is spent by then, so the answer is still waited
+// for and stored: the next command must not need a login.
+func TestRefreshOutlivesCommand(t *testing.T) {
+	as := newFakeAS(t)
+	f := newTestFlow(t, as, t.TempDir())
+	key := seedToken(t, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.HTTP = &http.Client{Transport: roundTripFn(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/token" {
+			cancel()                          // the deadline, with the request on its way
+			time.Sleep(20 * time.Millisecond) // let it take effect, if it is to
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	_, err := f.Token(ctx, "", "")
+	require.NoError(t, err)
+	stored, err := f.Store.Load(key)
+	require.NoError(t, err)
+	assert.Equal(t, "refresh-1", stored.RefreshToken)
+
+	// Already late: nothing is sent, and the refresh token is still good.
+	seedToken(t, f)
+	f.cached = nil
+	_, err = f.refresh(ctx, f.disco, "https://mcp.example.com/mcp", stored)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.EqualValues(t, 1, as.refreshCalls.Load())
+}
+
+func TestOutlive(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, cancel := outlive(parent, 30*time.Millisecond)
+	defer cancel()
+	cancelParent()
+	require.NoError(t, ctx.Err(), "not at once")
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a server that never answers must not hold the command")
+	}
+}
+
+type roundTripFn func(*http.Request) (*http.Response, error)
+
+func (f roundTripFn) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -18,14 +18,8 @@ import (
 func (a *App) Bridge(ctx context.Context, in io.Reader, out io.Writer) error {
 	a.log.InfoContext(ctx, "starting",
 		"app", "mcpurl", "version", a.opts.Version, "endpoint", a.prof.URL)
-	client := &mcp.Client{
-		Endpoint: a.prof.URL,
-		HTTP:     a.httpc,
-		Tokens:   a.tokenProvider(),
-		Logf:     a.logf,
-	}
 	b := &mcp.Bridge{
-		Client: client,
+		Client: a.client(a.tokenProvider(false)),
 		In:     in,
 		Out:    out,
 		Logf:   a.logf,
@@ -56,7 +50,7 @@ func (a *App) Login(ctx context.Context) (*oauth.Token, error) {
 // AccessToken returns a valid access token (refreshing or logging in as
 // needed). With static auth it returns the configured bearer value.
 func (a *App) AccessToken(ctx context.Context) (string, error) {
-	tp := a.tokenProvider()
+	tp := a.tokenProvider(false)
 	if tp == nil {
 		return "", errors.New("no-oauth: no token to print")
 	}

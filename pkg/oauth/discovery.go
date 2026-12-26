@@ -202,10 +202,12 @@ func (f *Flow) fetchJSON(ctx context.Context, rawURL string, out any) error {
 	req.Header.Set("Accept", "application/json")
 	resp, err := f.metadataClient().Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", rawURL, gate.Cause(err))
+		return transportError{fmt.Errorf("GET %s: %w", rawURL, gate.Cause(err))}
 	}
 	defer drainBody(resp) // the decoder stops at the value's end: keep the connection reusable
 	switch {
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return transportError{fmt.Errorf("GET %s: %s", rawURL, answered(resp))}
 	case resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("GET %s: %s", rawURL, answered(resp))
 	case !jsonType(mediaType(resp)):
@@ -287,7 +289,7 @@ func wellKnown(origin *url.URL, suffix, path string) string {
 // On error the scopes are still the challenge's: the client_credentials grant
 // goes on without a document.
 func (f *Flow) discoverPRM(ctx context.Context, canonical, challenge string) (issuer string, scopes []string, err error) {
-	from := "401" // the caller's: a rejected MCP request
+	from := errors.New("401") // the caller's: a rejected MCP request
 	if challenge == "" {
 		challenge, from = f.probeChallenge(ctx, canonical)
 	}
@@ -297,9 +299,9 @@ func (f *Flow) discoverPRM(ctx context.Context, canonical, challenge string) (is
 	var tried []error
 	switch {
 	case challenge == "":
-		tried = append(tried, errors.New(from+", no WWW-Authenticate"))
+		tried = append(tried, fmt.Errorf("%w, no WWW-Authenticate", from))
 	case ch.ResourceMetadata == "":
-		tried = append(tried, errors.New(from+", WWW-Authenticate without resource_metadata"))
+		tried = append(tried, fmt.Errorf("%w, WWW-Authenticate without resource_metadata", from))
 	}
 
 	// The challenge's URL first, then path-inserted and root well-known; a URL

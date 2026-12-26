@@ -88,6 +88,10 @@ mcpurl login  <url | @profile>           interactive browser PKCE login
                                          (service account: mint a token)
 mcpurl logout <url | @profile | --all>   drop stored tokens and client registration
 mcpurl token  <url | @profile>           print access_token (refreshed or re-minted)
+mcpurl tools  <url | @profile> [tool]    the server's instructions and tools,
+                                         or one tool with its schema
+mcpurl call   <url | @profile> <tool> ['<JSON object>' | -]
+                                         call one tool, answer to stdout
 mcpurl show   [name]                     list profiles / show one (no secrets)
 mcpurl claude-config <url | @profile>    print ready-to-paste client config
 mcpurl install   <url | @profile> [--client claude-desktop|cursor|windsurf]
@@ -102,7 +106,46 @@ discovery does the rest. A profile only pins what discovery can't provide
 (client_id where the server has no dynamic registration, a non-default
 callback port, scope overrides). The `@` is a
 readability marker, not a requirement: `@mysrv` and `mysrv` are the same
-target in every command.
+target in every command. The exception is a profile named like a command:
+`mcpurl @call` starts its bridge, `mcpurl call` is the command.
+
+## Tools from the shell
+
+`mcpurl call` makes one tool call and exits, `mcpurl tools` shows what there
+is to call. They are for scripts, pipes and agents with a shell; an MCP client
+that has the server connected does not need them.
+
+```bash
+mcpurl tools @mysrv              # the server's instructions and its tools
+mcpurl tools @mysrv db_query     # one tool: description and argument schema
+
+mcpurl call @mysrv help
+mcpurl call @mysrv db_query '{"target":"main","queries":[{"sql":"select 1"}]}' | jq '.results[0]'
+jq -n --rawfile q report.sql '{target:"main",queries:[{sql:$q}]}' | mcpurl call @mysrv db_query -
+```
+
+- **Arguments** are one JSON object, sent to the server byte for byte; `-`
+  reads it from stdin, none at all means `{}`.
+- **stdout is the answer** and nothing else: the text of the result, or its
+  `structuredContent` when there is no text. Images and other blocks are
+  skipped with a line on stderr; `--json` prints the whole result as the server
+  sent it.
+- **An error is an exit code**, not output that looks like data: 4 when the
+  tool answered with an error (its text is on stderr), 1 when the server is
+  unreachable or silent, 3 when somebody has to log in.
+- **No browser is ever opened.** A stored token is refreshed and a service
+  account mints one, but where only a login is left the command fails at once
+  and names it: `mcpurl login @mysrv`.
+- `--call-timeout` (`120s`, `0` = none) limits the whole command once the
+  arguments are read.
+- A server without auth needs `--no-oauth`.
+
+A call runs with your access, writes included. To let Claude Code call one
+tool without asking, allow that tool: `Bash(mcpurl call @mysrv db_query *)`.
+`Bash(mcpurl call *)` allows every tool of every profile. Such rules match the
+text of the command, and flags may come before the target
+(`mcpurl call -v @mysrv …`), so a *deny* rule of this kind protects nothing:
+access control belongs to the server.
 
 ## Profiles
 
@@ -197,6 +240,8 @@ it. Without a secret service (no D-Bus on a server) tokens land in plain
 | `--no-sse` | false | Don't open the GET listening stream |
 | `--allow-http` | false | Permit plain http for non-loopback hosts |
 | `--timeout 10s` | `10s` | Connect/TLS timeout (no overall response timeout — tools can be slow) |
+| `--call-timeout 120s` | `120s` | `call`, `tools`: limit for the whole command once the arguments are read, `0` = none |
+| `--json` | false | `call`, `tools`: print the server's JSON as it is |
 | `-v` | false | Debug log to stderr: statuses, challenges and failed-response bodies; never request headers or token material |
 
 ## How auth works
@@ -242,10 +287,11 @@ server. Metadata documents may redirect to another host, but only over https.
 
 | Code | Meaning |
 |------|---------|
-| 0 | stdin EOF / clean shutdown |
-| 1 | fatal transport error |
-| 2 | usage / bad profile |
-| 3 | auth failed |
+| 0 | stdin EOF / clean shutdown; `call`, `tools`: the answer is on stdout |
+| 1 | fatal transport error: the MCP or the authorization server is unreachable; `call`, `tools`: also no answer in time |
+| 2 | usage / bad profile, unknown tool name in `tools` |
+| 3 | auth failed; `call`, `tools`: login required |
+| 4 | `call`: the tool answered with an error |
 
 ## Troubleshooting
 
