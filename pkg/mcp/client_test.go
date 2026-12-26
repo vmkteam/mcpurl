@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vmkteam/mcpurl/pkg/gate"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -473,4 +476,31 @@ func TestDeleteSession(t *testing.T) {
 	require.NoError(t, c.Post(context.Background(), []byte(`{}`), nil))
 	c.DeleteSession(context.Background())
 	assert.True(t, deleted.Load(), "DELETE did not carry the session id")
+}
+
+// A refused redirect fails its one request with an error the user can act on;
+// the session goes on.
+func TestPostRedirectRefused(t *testing.T) {
+	var elsewhere atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "moved") {
+			http.Redirect(w, r, other.URL+"/mcp", http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	c := newTestClient(srv.URL, StaticToken("tok"))
+	var err error
+	c.HTTP, err = gate.Client(c.HTTP, srv.URL, nil)
+	require.NoError(t, err)
+
+	post := func(method string) error {
+		return c.Post(context.Background(), []byte(`{"jsonrpc":"2.0","method":"`+method+`"}`), func([]byte) {})
+	}
+	require.ErrorContains(t, post("moved"), "HTTP 307 redirect to "+other.URL+"/mcp not followed")
+	require.NoError(t, post("ping"))
+	assert.Zero(t, elsewhere.Load())
 }

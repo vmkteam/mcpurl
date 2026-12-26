@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/redact"
 )
 
@@ -97,7 +98,7 @@ var ErrSessionExpired = errors.New("session expired (HTTP 404)")
 // Client talks Streamable HTTP to one MCP endpoint.
 type Client struct {
 	Endpoint string
-	HTTP     *http.Client
+	HTTP     *http.Client  // its CheckRedirect decides where a token may follow (pkg/gate)
 	Tokens   TokenProvider // nil = no Authorization header
 	Logf     func(format string, args ...any)
 
@@ -215,7 +216,7 @@ func (c *Client) doAuthed(ctx context.Context, build func(token string) (*http.R
 		}
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("%s %s: %w", req.Method, c.Endpoint, err)
+			return nil, fmt.Errorf("%s %s: %w", req.Method, c.Endpoint, gate.Cause(err))
 		}
 		if resp.StatusCode/100 == 2 {
 			c.logResponse(req.Method, resp, nil)
@@ -539,7 +540,7 @@ func (c *Client) DeleteSession(ctx context.Context) {
 	c.prepare(req, token)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		c.debugf("DELETE session: %v", err)
+		c.debugf("DELETE session: %v", gate.Cause(err))
 		return
 	}
 	drain(resp)

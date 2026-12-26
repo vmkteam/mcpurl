@@ -20,10 +20,12 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/redact"
 )
 
 const (
+	schemeHTTPS   = "https"
 	methodS256    = "S256"           // the only PKCE method mcpurl speaks
 	scopeOpenID   = "openid"         // OIDC default scope
 	scopeProfile  = "profile"        // OIDC default scope
@@ -74,7 +76,7 @@ func Canonicalize(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("bad endpoint URL %q: %w", raw, err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+	if u.Scheme != "http" && u.Scheme != schemeHTTPS || u.Host == "" {
 		return "", fmt.Errorf("endpoint must be an absolute http(s) URL, got %q", raw)
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
@@ -101,7 +103,7 @@ func requireHTTPS(raw string) error {
 	if err != nil {
 		return err
 	}
-	if u.Scheme == "https" || IsLoopbackHost(u.Hostname()) {
+	if u.Scheme == schemeHTTPS || IsLoopbackHost(u.Hostname()) {
 		return nil
 	}
 	return fmt.Errorf("discovered URL %q is not https", raw)
@@ -163,6 +165,27 @@ func parseChallenge(h string) bearerChallenge {
 	return c
 }
 
+// metadataClient is httpc for metadata GETs. They carry no credential, and the
+// document is checked for its resource or issuer, so a redirect may lead to
+// another origin (an issuer moved from the apex to www). It may not lead to
+// plain http: whoever is on that path would name the token endpoint, and the
+// refresh token or the service account's secret goes there.
+func (f *Flow) metadataClient() *http.Client {
+	c := *f.httpc()
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		switch {
+		case len(via) >= maxMetadataRedirects:
+			return fmt.Errorf("stopped after %d redirects", maxMetadataRedirects)
+		case via[len(via)-1].URL.Scheme == schemeHTTPS && req.URL.Scheme != schemeHTTPS:
+			return fmt.Errorf("redirect to %s not followed: it is not https", req.URL.Redacted())
+		}
+		return requireHTTPS(req.URL.String())
+	}
+	return &c
+}
+
+const maxMetadataRedirects = 10
+
 // fetchJSON GETs a metadata document. RFC 9728 §3.2 and RFC 8414 §3.2
 // answer with a 200 and application/json; anything else is "not here", said
 // with the URL, status and media type. A host whose web app answers every
@@ -177,9 +200,9 @@ func (f *Flow) fetchJSON(ctx context.Context, rawURL string, out any) error {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := f.httpc().Do(req)
+	resp, err := f.metadataClient().Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("GET %s: %w", rawURL, gate.Cause(err))
 	}
 	defer drainBody(resp) // the decoder stops at the value's end: keep the connection reusable
 	switch {

@@ -101,8 +101,8 @@ func New(opts Options, msg io.Writer) (*App, error) {
 		return nil, err
 	}
 	// Every request of this run — MCP traffic, discovery, token requests —
-	// goes through one client, and profile headers reach the server's origin
-	// only.
+	// goes through one client: profile headers reach the server's origin only,
+	// and redirects stay within the origin of the request.
 	if a.httpc, err = gate.Client(mcp.DefaultHTTPClient(opts.Timeout), a.prof.URL, a.headers); err != nil {
 		return nil, err
 	}

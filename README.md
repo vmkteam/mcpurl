@@ -233,7 +233,10 @@ stores it the same way and mints the next one before it expires — see
 [Headless / service accounts](#headless--service-accounts). Token-endpoint
 requests never follow redirects: on 307/308 the form — a password, a refresh
 token, an authorization code — would be re-sent to wherever `Location`
-points.
+points. Other requests follow a redirect only within the same origin (scheme,
+host, port) and only when it keeps the method, so a 307 from `/mcp` to `/mcp/`
+works, and the token, the session id and tool arguments never leave the
+server. Metadata documents may redirect to another host, but only over https.
 
 ## Exit codes
 
@@ -266,6 +269,10 @@ points.
   `200 text/html, not a metadata document`: the host's web app answers that
   well-known path, so the server must name its metadata in the 401's
   `resource_metadata` — or pin `issuer` in the profile.
+- `HTTP 307 redirect to … not followed`? The server answers from another URL
+  than the configured one: put the URL from the message in the profile. When it
+  says `it is plain http`, the server does not know it is behind a TLS proxy —
+  the `https` URL in the message avoids the redirect.
 - `… names authorization server X, but the profile pins issuer Y`? The
   server's metadata points at another IdP than the profile's `issuer`: fix
   whichever is wrong — the service account's secret goes to the configured

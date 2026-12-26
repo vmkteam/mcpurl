@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/redact"
 )
 
@@ -33,7 +34,7 @@ type Flow struct {
 	Store        Store
 	Clients      *ClientStore // dynamic registrations; nil = ClientsDir()
 	LockDir      string       // default: LockDir()
-	HTTP         *http.Client // nil = http.DefaultClient; carries the profile headers (pkg/gate)
+	HTTP         *http.Client // nil = http.DefaultClient; carries the profile headers and the redirect rule (pkg/gate)
 	Logf         func(format string, args ...any)
 	Warnf        func(format string, args ...any) // operator-facing events; nil = Logf
 	Msg          io.Writer                        // user-facing output (browser hint); nil = stderr
@@ -541,7 +542,7 @@ func (f *Flow) probeChallenge(ctx context.Context, canonical string) (challenge,
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	resp, err := f.httpc().Do(req)
 	if err != nil {
-		return "", "probe POST: " + err.Error()
+		return "", "probe POST: " + gate.Cause(err).Error()
 	}
 	challenge = resp.Header.Get("WWW-Authenticate")
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, probeBodyLimit))

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/vmkteam/mcpurl/pkg/gate"
 	"github.com/vmkteam/mcpurl/pkg/redact"
 )
 
@@ -181,7 +182,7 @@ func (f *Flow) register(ctx context.Context, d *discovery) (*Registration, error
 	req.Header.Set("Accept", "application/json")
 	resp, err := f.httpc().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("client registration at %s: %w", endpoint, gate.Cause(err))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

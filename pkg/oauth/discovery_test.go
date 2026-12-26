@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -562,4 +563,43 @@ func TestDiscoveryProfileHeaders(t *testing.T) {
 		assert.Contains(t, seen, "GET "+as.srv.URL+"/.well-known/openid-configuration gate=secret")
 		assert.Contains(t, seen, "POST "+as.srv.URL+"/token gate=secret")
 	})
+}
+
+// transportFunc answers requests without a network: the only way to have a
+// plain http URL on a host that is not loopback.
+type transportFunc func(*http.Request) *http.Response
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r), nil }
+
+// Metadata read over plain http could name any token endpoint, so a redirect
+// there is no answer, and discovery goes on to the next candidate. Following
+// one to another https origin is covered by TestDiscoveryProfileHeaders.
+func TestMetadataRedirectToPlainHTTP(t *testing.T) {
+	const issuer = "https://idp.example.com"
+	for _, target := range []string{"http://idp.example.com/md", "http://127.0.0.1:1/md"} {
+		t.Run(target, func(t *testing.T) {
+			var seen []string
+			respond := func(status int, header, value, body string) *http.Response {
+				return &http.Response{StatusCode: status, Header: http.Header{header: {value}}, Body: io.NopCloser(strings.NewReader(body))}
+			}
+			f := newTestFlow(t, newFakeAS(t), t.TempDir())
+			f.HTTP = &http.Client{Transport: transportFunc(func(r *http.Request) *http.Response {
+				seen = append(seen, r.URL.String())
+				if r.URL.Path == "/.well-known/oauth-authorization-server" {
+					return respond(http.StatusFound, "Location", target, "")
+				}
+				return respond(http.StatusOK, "Content-Type", "application/json", `{"issuer":"`+issuer+`",
+					"authorization_endpoint":"`+issuer+`/auth","token_endpoint":"`+issuer+`/token","code_challenge_methods_supported":["S256"]}`)
+			})}
+
+			var md ASMetadata
+			err := f.fetchJSON(context.Background(), issuer+"/.well-known/oauth-authorization-server", &md)
+			require.ErrorContains(t, err, "redirect to "+target+" not followed: it is not https")
+
+			as, err := f.discoverAS(context.Background(), issuer)
+			require.NoError(t, err)
+			assert.Equal(t, issuer+"/token", as.TokenEndpoint)
+			assert.NotContains(t, seen, target)
+		})
+	}
 }
